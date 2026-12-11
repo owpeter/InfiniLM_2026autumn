@@ -1,4 +1,7 @@
 #include "qwen3_next_gated_deltanet.hpp"
+#ifdef INFINILM_NT_EXPERTS
+#include "nt_expert_epilogue.h"
+#endif
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../weights/weights.hpp"
 #include "execution/submit.hpp"
@@ -429,6 +432,22 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
     auto delta_out_2d = delta_out->as_strided(
         {batch_size * seq_len * local_num_value_heads_, value_head_dim_},
         {static_cast<infinilm::runtime::Stride>(value_head_dim_), 1});
+#ifdef INFINILM_NT_EXPERTS
+    if (is_decode && runtime.device().type() == infinilm::runtime::Device::Type::kMetax
+        && !runtime.isGraphRecording() && local_num_value_heads_ == 8 && value_head_dim_ == 128
+        && delta_out_2d->size(0) > 0 && delta_out_2d->size(0) <= 128
+        && delta_out_2d->dtype() == infinilm::runtime::DataType::kBFloat16
+        && z->dtype() == delta_out_2d->dtype() && z->numel() == delta_out_2d->numel()
+        && z->is_contiguous() && norm_->weight()->is_contiguous() && norm_->dtype() == z->dtype()) {
+        auto gated = infinilm::runtime::Tensor::empty(runtime, z->shape(), z->dtype());
+        const auto rc = infinilm_nt_delta_norm(runtime.device().index(), runtime.stream(),
+            delta_out_2d->size(0), static_cast<float>(norm_->eps()), delta_out_2d->data(), z->data(),
+            norm_->weight()->data(), gated->data());
+        if (rc != 0) throw std::runtime_error("NineToothed gated normalization launch failed: " + std::to_string(rc));
+        INFINILM_TRACE_OP(NineToothedDeltaGatedNorm, gated);
+        return out_proj_->forward(runtime, gated);
+    }
+#endif
     auto v_norm_2d = norm_->forward(runtime, delta_out_2d);
     auto v_norm = v_norm_2d->as_strided(
         {batch_size, seq_len, local_value_dim_},
