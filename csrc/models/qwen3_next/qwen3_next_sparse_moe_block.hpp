@@ -12,6 +12,7 @@
 namespace infinilm::models::qwen3_next {
 
 class Qwen3NextSharedExpert : public infinilm::weights::ModelWeights {
+    friend class Qwen3NextSparseMoeBlock;
 protected:
     infinilm::runtime::Device device_;
 
@@ -40,6 +41,7 @@ protected:
 
 class Qwen3NextSparseMoeBlock : public infinilm::weights::ModelWeights {
 public:
+    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
     Qwen3NextSparseMoeBlock(infinilm::runtime::Runtime &runtime,
                             std::shared_ptr<infinilm::config::ModelConfig> model_config,
                             size_t layer_idx,
@@ -56,6 +58,8 @@ protected:
     std::shared_ptr<infinilm::layers::moe::FusedMoE> fused_moe_;
     std::shared_ptr<Qwen3NextSharedExpert> shared_expert_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> shared_expert_gate_;
+    bool pack_router_projection_{false};
+    infinilm::runtime::Tensor packed_router_weight_;
 };
 
 } // namespace infinilm::models::qwen3_next

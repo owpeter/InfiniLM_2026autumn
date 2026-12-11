@@ -52,6 +52,8 @@ with TemporaryDirectory(dir=args.output_dir) as temp:
                 ((256, 1), (262144, 128, 1), (10, 1), (2048, 1)), args.tp_expert_warps, 'tp_down')
     emit_kernel(build, 'infinilm_tp_expert_sum', expert_source,
                 ((2048, 1), (10, 1), (2048, 1)), 4, 'sum')
+    emit_kernel(build, 'infinilm_packed_shared_router', 'topk_softmax/shared_router.py',
+                ((800, 1), (10, 1), (128, 1), (1, 1), (10, 1)), 1)
     library = build / 'libinfinilm_nt_experts.so'
     sources = sorted(p for p in build.glob('*.cpp') if not p.name.endswith('.tmp.cpp'))
     assert sources and (build/'infinilm_moe_shared_epilogue.h').is_file()

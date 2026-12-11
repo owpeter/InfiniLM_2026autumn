@@ -9,6 +9,10 @@ extern "C" int infinilm_nt_expert_epilogue(int device, void* stream, std::uint64
 extern "C" int infinilm_nt_delta_norm(int device, void* stream, std::uint64_t rows, float epsilon,
         const void* delta, const void* gate, const void* weight, void* output);
 
+// Contiguous packed projection [tokens,800], outputs [tokens,10/128/1/10].
+extern "C" int infinilm_nt_shared_router(int device, void* stream, std::uint64_t tokens,
+        const void* packed, void* ids, void* activated, void* logits, void* scores);
+
 // Qwen TP4, EP1. The caller owns tokens * 10 * (256 + 2048) BF16 scratch elements.
 extern "C" int infinilm_nt_tp_experts(int device, void* stream, std::uint64_t tokens,
         const void* hidden, const void* w13, const void* w2, const void* scores, const void* ids,

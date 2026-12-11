@@ -1,5 +1,6 @@
 #include "qwen3_next_sparse_moe_block.hpp"
 #include "../../layers/mlp/fused_activation.hpp"
+#include "../../layers/moe/ep/ep_config.hpp"
 #include "../../weights/weights.hpp"
 #include "execution/submit.hpp"
 
@@ -13,6 +14,8 @@
 
 #ifdef INFINILM_NT_EXPERTS
 #include "nt_expert_epilogue.h"
+#include "../../layers/linear/dense.hpp"
+#include <array>
 #endif
 
 namespace infinilm::models::qwen3_next {
@@ -81,6 +84,7 @@ Qwen3NextSparseMoeBlock::Qwen3NextSparseMoeBlock(
         throw std::invalid_argument("Next construction requires matching eager Runtime/rank");
     }
     try {
+        pack_router_projection_ = rank_info.tp_size == 4 && ep_config.backend == layers::moe::EPBackend::Disabled;
         gate_ = std::make_shared<infinilm::layers::moe::TopKRouter>(runtime, model_config);
         this->bind_child("gate", gate_);
         experts_ = std::make_shared<infinilm::layers::moe::FusedMoeExperts>(runtime, model_config, rank_info, ep_config);
@@ -101,6 +105,55 @@ Qwen3NextSparseMoeBlock::Qwen3NextSparseMoeBlock(
     }
 }
 
+void Qwen3NextSparseMoeBlock::process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) {
+#ifdef INFINILM_NT_EXPERTS
+    using namespace infinilm::runtime;
+    runtime.assertOwnerThread();
+    packed_router_weight_ = {};
+    if (!pack_router_projection_ || pre_transpose || runtime.device().type() != Device::Type::kMetax
+        || runtime.graphCaptureState() != execution::graph::GraphManager::CaptureState::kInactive) {
+        return;
+    }
+    const auto &gate_up = *shared_expert_->gate_up_proj_;
+    for (const nn::BaseLinear *projection : std::array<const nn::BaseLinear *, 2>{&gate_up, shared_expert_gate_.get()}) {
+        if (projection->get_quantization()->get_quant_scheme() != quantization::QuantScheme::NONE
+            || projection->has_bias() || projection->alpha() != 1.0f || projection->output_dtype() != DataType::kBFloat16) {
+            return;
+        }
+    }
+    const std::array<Tensor, 3> weights{
+        gate_->normalized_softmax_weight(512, 10), gate_up.weight(), shared_expert_gate_->weight()};
+    constexpr std::array<size_t, 3> widths{512, 256, 1};
+    for (size_t i = 0; i < widths.size(); ++i) {
+        if (!weights[i] || weights[i]->shape() != Shape{widths[i], 2048}
+            || weights[i]->device() != runtime.device() || weights[i]->dtype() != DataType::kBFloat16
+            || !weights[i]->is_contiguous()) {
+            return;
+        }
+    }
+    auto packed = Tensor::empty(runtime, {800, 2048}, DataType::kBFloat16);
+    auto padding = packed->narrow({{0, 769, 31}});
+    std::array<Tensor, 3> destinations;
+    size_t offset = 0;
+    for (size_t i = 0; i < widths.size(); ++i) {
+        destinations[i] = packed->narrow({{0, offset, widths[i]}});
+        offset += widths[i];
+    }
+    try {
+        for (size_t i = 0; i < widths.size(); ++i) {
+            destinations[i]->copy_from(runtime, weights[i]);
+        }
+        execution::submit<infini::ops::Fill>(runtime, execution::RecordingPolicy::DeviceOnly,
+            infini::ops::Fill::DefaultConfig(runtime.device().type()), padding, 0.0, padding);
+        runtime.syncStream();
+        packed_router_weight_ = std::move(packed);
+    } catch (...) {
+        try { runtime.syncStream(); } catch (...) { std::terminate(); }
+        throw;
+    }
+#endif
+}
+
 infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Runtime &runtime,
                                                            const infinilm::runtime::Tensor &hidden_states) const {
     ASSERT(hidden_states->ndim() == 3);
@@ -108,7 +161,27 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
     auto shape = hidden_states->shape();
     auto hidden_states_reshaped = hidden_states->view({shape[0] * shape[1], shape[2]});
 
-    auto [routing_weights, selected_experts] = gate_->forward(runtime, hidden_states_reshaped);
+    infinilm::runtime::Tensor routing_weights, selected_experts, intermediate, ops_input;
+#ifdef INFINILM_NT_EXPERTS
+    const auto tokens = shape[0] * shape[1];
+    if (packed_router_weight_ && !runtime.isGraphRecording() && tokens > 0 && tokens <= 16
+        && shape[2] == 2048 && hidden_states->is_contiguous()
+        && hidden_states->device() == runtime.device() && hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16) {
+        using namespace infinilm::runtime;
+        auto packed = layers::linear::dense_projection(runtime, hidden_states_reshaped, packed_router_weight_, std::nullopt);
+        routing_weights = Tensor::empty(runtime, {tokens, 10}, DataType::kFloat32);
+        selected_experts = Tensor::empty(runtime, {tokens, 10}, DataType::kInt32);
+        intermediate = Tensor::empty(runtime, {shape[0], shape[1], 128}, DataType::kBFloat16);
+        ops_input = Tensor::empty(runtime, {shape[0], shape[1], 1}, DataType::kBFloat16);
+        const int rc = infinilm_nt_shared_router(runtime.device().index(), runtime.stream(), tokens,
+            packed->data(), selected_experts->data(), intermediate->data(), ops_input->data(), routing_weights->data());
+        if (rc) throw std::runtime_error("NineToothed shared router launch failed: " + std::to_string(rc));
+        INFINILM_TRACE_OP(NineToothedPackedSharedRouter, routing_weights);
+    } else
+#endif
+    {
+        std::tie(routing_weights, selected_experts) = gate_->forward(runtime, hidden_states_reshaped);
+    }
     infinilm::layers::moe::TopKOutput topk_output{
         routing_weights,
         selected_experts,
@@ -119,11 +192,13 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
         topk_output,
         experts_->moe_weights());
 
-    auto shared_states = shared_expert_->forward(runtime, hidden_states);
-    auto hidden_states_for_gate = hidden_states;
-    const auto ops_input = shared_expert_gate_->forward(runtime, hidden_states_for_gate);
+    auto shared_states = intermediate ? shared_expert_->down_proj_->forward(runtime, intermediate)
+                                      : shared_expert_->forward(runtime, hidden_states);
+    if (!ops_input) {
+        auto hidden_states_for_gate = hidden_states;
+        ops_input = shared_expert_gate_->forward(runtime, hidden_states_for_gate);
+    }
 #ifdef INFINILM_NT_EXPERTS
-    const auto tokens = shape[0] * shape[1];
     if (runtime.device().type() == infinilm::runtime::Device::Type::kMetax
         && !runtime.isGraphRecording() && tokens > 0 && tokens <= 16 && shape[2] == 2048
         && routed_states->dtype() == infinilm::runtime::DataType::kBFloat16

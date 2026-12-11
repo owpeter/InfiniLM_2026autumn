@@ -4,7 +4,21 @@
 #include "infinilm_tp_expert_gate.h"
 #include "infinilm_tp_expert_down.h"
 #include "infinilm_tp_expert_sum.h"
+#include "infinilm_packed_shared_router.h"
 #include <cuda_runtime.h>
+
+extern "C" int infinilm_nt_shared_router(int device, void* stream, std::uint64_t tokens,
+        const void* packed, void* ids, void* activated, void* logits, void* scores) {
+    if (!tokens || tokens > 16 || !packed || !ids || !activated || !logits || !scores) return -1;
+    const auto status = cudaSetDevice(device);
+    if (status != cudaSuccess) return static_cast<int>(status);
+    std::uint64_t input_shape[]{tokens, 800}, route_shape[]{tokens, 10};
+    std::uint64_t act_shape[]{tokens, 128}, logit_shape[]{tokens, 1};
+    std::int64_t input_strides[]{800, 1}, route_strides[]{10, 1}, act_strides[]{128, 1}, logit_strides[]{1, 1};
+    return launch_infinilm_packed_shared_router(stream, {const_cast<void*>(packed), input_shape, input_strides},
+        {ids, route_shape, route_strides}, {activated, act_shape, act_strides},
+        {logits, logit_shape, logit_strides}, {scores, route_shape, route_strides});
+}
 
 extern "C" int infinilm_nt_tp_experts(int device, void* stream, std::uint64_t tokens,
         const void* hidden, const void* w13, const void* w2, const void* scores, const void* ids,
