@@ -122,7 +122,8 @@ CombineInput CudaFusedMoeRunner::run(infinilm::runtime::Runtime &runtime,
             && dispatch_output.format == DispatchOutputFormat::Standard && !dispatch_output.expert_map
             && !dispatch_output.hidden_states_scale && !weights.packed_b13 && !weights.packed_b2
             && num_local_experts_ == 512 && intermediate_size_per_partition_ == 128 && hidden_size_ == 2048
-            && hidden->ndim() == 2 && hidden->size(0) > 0 && hidden->size(0) <= 16 && hidden->size(1) == 2048
+            && hidden->ndim() == 2 && hidden->size(0) > 0 && hidden->size(0) <= kMaxDirectTpExpertTokens
+            && hidden->size(1) == 2048
             && hidden->dtype() == DataType::kBFloat16 && hidden->is_contiguous()
             && ids->ndim() == 2 && ids->size(0) == hidden->size(0) && ids->size(1) == 10
             && ids->dtype() == DataType::kInt32 && ids->is_contiguous()

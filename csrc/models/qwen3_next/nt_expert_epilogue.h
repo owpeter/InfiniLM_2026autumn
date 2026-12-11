@@ -14,6 +14,7 @@ extern "C" int infinilm_nt_shared_router(int device, void* stream, std::uint64_t
         const void* packed, void* ids, void* activated, void* logits, void* scores);
 
 // Qwen TP4, EP1. The caller owns tokens * 10 * (256 + 2048) BF16 scratch elements.
+inline constexpr std::uint64_t kMaxDirectTpExpertTokens = 64;
 extern "C" int infinilm_nt_tp_experts(int device, void* stream, std::uint64_t tokens,
         const void* hidden, const void* w13, const void* w2, const void* scores, const void* ids,
         void* scratch, void* output);

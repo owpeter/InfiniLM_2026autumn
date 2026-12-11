@@ -23,7 +23,7 @@ extern "C" int infinilm_nt_shared_router(int device, void* stream, std::uint64_t
 extern "C" int infinilm_nt_tp_experts(int device, void* stream, std::uint64_t tokens,
         const void* hidden, const void* w13, const void* w2, const void* scores, const void* ids,
         void* scratch, void* output) {
-    if (!tokens || tokens > 16 || !hidden || !w13 || !w2 || !scores || !ids || !scratch || !output) return -1;
+    if (!tokens || tokens > kMaxDirectTpExpertTokens || !hidden || !w13 || !w2 || !scores || !ids || !scratch || !output) return -1;
     const auto status = cudaSetDevice(device);
     if (status != cudaSuccess) return static_cast<int>(status);
     const auto pairs = tokens * 10;
