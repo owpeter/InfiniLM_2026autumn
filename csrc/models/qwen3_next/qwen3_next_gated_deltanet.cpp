@@ -337,7 +337,7 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
     const bool is_decode = mamba_metadata.input_offsets.value()->shape()[0] - 1 == seq_len;
     infinilm::runtime::Tensor qkv, z, a, b;
 #ifdef INFINILM_NT_EXPERTS
-    if (packed_decode_weight_ && is_decode && batch_size == 1 && seq_len > 0 && seq_len <= 16
+    if (packed_decode_weight_ && is_decode && batch_size == 1 && seq_len == 1
         && !runtime.isGraphRecording() && hidden_states->is_contiguous()
         && hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16) {
         auto packed = layers::linear::dense_projection(runtime, hidden_states, packed_decode_weight_, std::nullopt);

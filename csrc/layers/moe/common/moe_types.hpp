@@ -71,6 +71,7 @@ struct MoeWorkspace {
     infinilm::runtime::Tensor ep_gathered_topk_ids;
     infinilm::runtime::Tensor ep_reduced_hidden_states;
     infinilm::runtime::Tensor fused_moe_output;
+    infinilm::runtime::Tensor tp_expert_scratch;
 
     infinilm::runtime::Tensor sorted_token_ids;
     infinilm::runtime::Tensor expert_ids;
