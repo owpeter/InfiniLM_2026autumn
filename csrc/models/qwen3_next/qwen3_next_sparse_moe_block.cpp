@@ -11,6 +11,10 @@
 #include <stdexcept>
 #include <string>
 
+#ifdef INFINILM_NT_EXPERTS
+#include "nt_expert_epilogue.h"
+#endif
+
 namespace infinilm::models::qwen3_next {
 
 Qwen3NextSharedExpert::Qwen3NextSharedExpert(
@@ -118,6 +122,24 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
     auto shared_states = shared_expert_->forward(runtime, hidden_states);
     auto hidden_states_for_gate = hidden_states;
     const auto ops_input = shared_expert_gate_->forward(runtime, hidden_states_for_gate);
+#ifdef INFINILM_NT_EXPERTS
+    const auto tokens = shape[0] * shape[1];
+    if (runtime.device().type() == infinilm::runtime::Device::Type::kMetax
+        && !runtime.isGraphRecording() && tokens > 0 && tokens <= 16 && shape[2] == 2048
+        && routed_states->dtype() == infinilm::runtime::DataType::kBFloat16
+        && shared_states->dtype() == routed_states->dtype() && ops_input->dtype() == routed_states->dtype()
+        && routed_states->is_contiguous() && shared_states->is_contiguous() && ops_input->is_contiguous()
+        && routed_states->numel() == tokens * shape[2] && shared_states->shape() == shape
+        && ops_input->numel() == tokens) {
+        runtime.assertOwnerThread();
+        auto output = infinilm::runtime::Tensor::empty(runtime, shape, routed_states->dtype());
+        const auto rc = infinilm_nt_expert_epilogue(runtime.device().index(), runtime.stream(), tokens,
+            routed_states->data(), shared_states->data(), ops_input->data(), output->data());
+        if (rc != 0) throw std::runtime_error("NineToothed shared expert launch failed: " + std::to_string(rc));
+        INFINILM_TRACE_OP(NineToothedSharedExpert, output);
+        return output;
+    }
+#endif
     auto shared_gate = infinilm::runtime::Tensor::empty(runtime, ops_input->shape(), ops_input->dtype());
     infinilm::execution::submit<infini::ops::Sigmoid>(
         runtime, infini::ops::Sigmoid::DefaultConfig(runtime.device().type()), ops_input, shared_gate);
