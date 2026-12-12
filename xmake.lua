@@ -136,9 +136,7 @@ target("_infinilm")
 
     local nt_experts = os.getenv("INFINILM_NT_EXPERTS_DIR")
     if nt_experts and nt_experts ~= "" then
-        if not os.isfile(nt_experts .. "/libinfinilm_nt_experts.so") then
-            raise("Build the NineToothed expert epilogue before enabling INFINILM_NT_EXPERTS_DIR")
-        end
+        -- The linker will require this library. AOT and C++ compilation may run concurrently.
         add_defines("INFINILM_NT_EXPERTS")
         add_linkdirs(nt_experts)
         add_links("infinilm_nt_experts")
