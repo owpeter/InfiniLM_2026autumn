@@ -63,6 +63,25 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward(
     const infinilm::InfinilmModel::Input &input,
     global_state::ForwardContext &forward_context) const {
     auto hidden_states = model_->forward(input, forward_context);
+    // The sampling path accepts one logits row per request. A rectangular
+    // paged prefill needs only its last rows, while verification and MTP
+    // can still request all positions. Keep the full path for ragged input.
+    auto &runtime = forward_context.require_runtime();
+    if (runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
+        && !input.sample_all_positions && input.block_tables && input.input_offsets
+        && !input.target_hidden_states && !runtime.isGraphRecording()
+        && hidden_states->ndim() == 3 && hidden_states->is_contiguous()) {
+        const auto tokens = hidden_states->size(0) * hidden_states->size(1);
+        const auto width = hidden_states->size(2);
+        const auto rows = input.input_offsets.value()->numel();
+        const auto length = forward_context.attn_metadata.max_query_length;
+        if (tokens > 4096 && rows > 1 && length > 1
+            && tokens % (rows - 1) == 0 && tokens / (rows - 1) == length) {
+            auto last = hidden_states->view({rows - 1, length, width})
+                            ->narrow({{1, length - 1, 1}});
+            hidden_states = last->contiguous(runtime)->view({1, rows - 1, width});
+        }
+    }
     auto logits = lm_head_->forward(*forward_context.runtime, hidden_states);
     return {logits};
 }
