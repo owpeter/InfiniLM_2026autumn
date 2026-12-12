@@ -139,6 +139,10 @@ target("_infinilm")
         -- The linker will require this library. AOT and C++ compilation may run concurrently.
         add_defines("INFINILM_NT_EXPERTS")
         add_linkdirs(nt_experts)
+        if os.getenv("INFINILM_NT_PARALLEL_PROMPT") == "1" then
+            add_defines("INFINILM_NT_PARALLEL_PROMPT")
+            add_links("infinilm_nt_prompt")
+        end
         add_links("infinilm_nt_experts")
     end
 

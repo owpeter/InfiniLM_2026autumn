@@ -4,6 +4,7 @@ import importlib.util
 import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 import torch  # Initialize the vendor runtime before NineToothed.
@@ -14,7 +15,12 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--infiniops', type=Path, required=True)
 parser.add_argument('--output-dir', type=Path, required=True)
 parser.add_argument('--tp-expert-warps', type=int, choices=(1, 2, 4), default=2)
+parser.add_argument('--direct-compiler', type=Path,
+                    help='NineToothed src directory with CoreX alignment support for direct GEMV')
+parser.add_argument('--direct-b16-only', action='store_true')
 args = parser.parse_args()
+if args.direct_b16_only and not args.direct_compiler:
+    parser.error('--direct-b16-only requires --direct-compiler')
 passes = default_spec('triton').passes
 sdk = Path(os.environ.get('COREX_HOME') or '/usr/local/corex')
 repo = Path(__file__).resolve().parents[2]
@@ -67,11 +73,23 @@ with TemporaryDirectory(dir=args.output_dir) as temp:
                 ((64, 1), (131072, 64, 1), (1,), (1,), (2048, 1)), 4, 'down', block_elements=8192)
     emit_kernel(build, 'infinilm_tp_prompt_sum', grouped,
                 ((2048, 1), (10, 1), (10, 1), (2048, 1)), 4, 'sum')
+    flags = []
+    if args.direct_compiler:
+        # Keep all original launchers and shared-expert BF16 rounding unchanged.
+        # Use a separate compiler process and cache only for the new projections.
+        env = os.environ.copy()
+        env['PYTHONPATH'] = os.pathsep.join((str(args.direct_compiler.resolve()), env.get('PYTHONPATH', '')))
+        env['NINETOOTHED_CACHE_DIR'] = str(args.output_dir.resolve() / 'direct-cache')
+        subprocess.run([sys.executable, str(Path(__file__).with_name('tp8_direct.py')),
+                        str(build.resolve())], env=env, check=True)
+        flags.append('-DINFINILM_TP8_TILED_DIRECT')
+        if args.direct_b16_only:
+            flags.append('-DINFINILM_TP8_TILED_B16_ONLY')
     library = build / 'libinfinilm_nt_experts.so'
     sources = sorted(p for p in build.glob('*.cpp') if not p.name.endswith('.tmp.cpp'))
     assert sources and (build/'infinilm_moe_shared_gate.h').is_file()
     subprocess.run([os.environ.get('CXX', 'g++'), '-std=c++17', '-O3', '-shared', '-fPIC',
-        '-I'+str(build), '-I'+str(repo/'csrc/models/qwen3_next'), '-I'+str(sdk/'include'),
+        *flags, '-I'+str(build), '-I'+str(repo/'csrc/models/qwen3_next'), '-I'+str(sdk/'include'),
         *map(str, sources), str(Path(__file__).with_name('expert_bridge.cpp')),
         str(Path(__file__).with_name('tp_prompt_bridge.cpp')),
         '-L'+str(sdk/'lib64'), '-l:libcuda.so.1', '-lcudart', '-Wl,-z,defs',

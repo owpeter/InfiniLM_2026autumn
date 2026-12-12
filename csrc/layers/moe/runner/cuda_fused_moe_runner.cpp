@@ -7,6 +7,9 @@
 #ifdef INFINILM_NT_EXPERTS
 #include "../../../models/qwen3_next/nt_expert_epilogue.h"
 #endif
+#ifdef INFINILM_NT_PARALLEL_PROMPT
+#include "../../../models/qwen3_next/nt_parallel_prompt.h"
+#endif
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -121,13 +124,18 @@ CombineInput CudaFusedMoeRunner::run(infinilm::runtime::Runtime &runtime,
         const auto &ids = topk.topk_ids;
         const auto &scores = topk.topk_weights;
         using infinilm::runtime::DataType;
+#ifdef INFINILM_NT_PARALLEL_PROMPT
+        const bool parallel_prompt = hidden->ndim() == 2 && nt_prompt::use_parallel(hidden->size(0));
+#else
+        constexpr bool parallel_prompt = false;
+#endif
         if (!recording && runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
             && dispatch_output.format == DispatchOutputFormat::Standard && !dispatch_output.expert_map
             && !dispatch_output.hidden_states_scale && !weights.packed_b13 && !weights.packed_b2
             && num_local_experts_ == 512 && intermediate_size_per_partition_ == 64 && hidden_size_ == 2048
             && hidden->ndim() == 2 && hidden->size(0) > 0
             && (hidden->size(0) <= kMaxDirectTpExpertTokens
-                || (nt_tp_prompt::supports(hidden->size(0)) && align_block_size_ == 16))
+                || ((parallel_prompt || nt_tp_prompt::supports(hidden->size(0))) && align_block_size_ == 16))
             && hidden->size(1) == 2048
             && hidden->dtype() == DataType::kBFloat16 && hidden->is_contiguous()
             && ids->ndim() == 2 && ids->size(0) == hidden->size(0) && ids->size(1) == 10
@@ -140,6 +148,23 @@ CombineInput CudaFusedMoeRunner::run(infinilm::runtime::Runtime &runtime,
             check_packed_weight_tensor(weights.packed_w2, "w2", runtime.device(), hidden->dtype(), {512, 2048, 64});
             ensure_tensor(runtime, workspace.fused_moe_output, hidden->shape(), hidden->dtype(), runtime.device());
             workspace.fused_moe_output_tokens_capacity = hidden->size(0);
+#ifdef INFINILM_NT_PARALLEL_PROMPT
+            if (parallel_prompt) {
+                const nt_prompt::Layout layout(hidden->size(0));
+                prompt_scratch = infinilm::runtime::Tensor::empty(runtime, {layout.elements()}, hidden->dtype());
+                const int rc = infinilm_nt_parallel_prompt(runtime.device().index(), runtime.stream(), hidden->size(0),
+                    hidden->data(), weights.packed_w13->data(), weights.packed_w2->data(), scores->data(), ids->data(),
+                    prompt_scratch->data(), workspace.fused_moe_output->data());
+                if (rc) throw std::runtime_error("NineToothed parallel prompt failed: " + std::to_string(rc));
+                INFINILM_TRACE_OP(NineToothedParallelPrompt, workspace.fused_moe_output);
+                auto output = workspace.fused_moe_output;
+                if (hidden->size(0) > 4096) {
+                    workspace.fused_moe_output_tokens_capacity = 0;
+                    workspace.fused_moe_output.reset();
+                }
+                return {CombineInputFormat::Standard, output, topk, {}};
+            }
+#endif
             if (nt_tp_prompt::supports(hidden->size(0))) {
                 runner_input = prepare_runner_input(runtime, dispatch_output, workspace);
                 const auto &routing = runner_input.routing_metadata;

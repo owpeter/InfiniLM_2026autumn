@@ -4,6 +4,10 @@
 #include "infinilm_delta_gated_norm.h"
 #include "infinilm_tp_expert_gate.h"
 #include "infinilm_tp_expert_down.h"
+#ifdef INFINILM_TP8_TILED_DIRECT
+#include "ix_g4k256w1f.h"
+#include "ix_d128k64w4.h"
+#endif
 #include "infinilm_tp_expert_sum.h"
 #include "infinilm_packed_shared_router.h"
 #include <cuda_runtime.h>
@@ -36,10 +40,21 @@ extern "C" int infinilm_nt_tp_experts(int device, void* stream, std::uint64_t to
     NineToothedTensor route{const_cast<void*>(ids), route_shape, route_strides};
     NineToothedTensor gated{scratch, gate_shape, gate_strides};
     NineToothedTensor experts{static_cast<std::uint16_t*>(scratch) + pairs * 128, expert_shape, hidden_strides};
-    int rc = launch_infinilm_tp_expert_gate(stream, {const_cast<void*>(hidden), hidden_shape, hidden_strides},
+    auto gate = launch_infinilm_tp_expert_gate;
+    auto down = launch_infinilm_tp_expert_down;
+#ifdef INFINILM_TP8_TILED_DIRECT
+#ifdef INFINILM_TP8_TILED_B16_ONLY
+    if (tokens == 16)
+#endif
+    {
+        gate = launch_ix_g4k256w1f;
+        down = launch_ix_d128k64w4;
+    }
+#endif
+    int rc = gate(stream, {const_cast<void*>(hidden), hidden_shape, hidden_strides},
         {const_cast<void*>(w13), w13_shape, w13_strides}, route, gated);
     if (rc) return rc;
-    rc = launch_infinilm_tp_expert_down(stream, gated, {const_cast<void*>(w2), w2_shape, w2_strides}, route, experts);
+    rc = down(stream, gated, {const_cast<void*>(w2), w2_shape, w2_strides}, route, experts);
     if (rc) return rc;
     return launch_infinilm_tp_expert_sum(stream, experts, {const_cast<void*>(scores), route_shape, route_strides},
         {output, hidden_shape, hidden_strides});
