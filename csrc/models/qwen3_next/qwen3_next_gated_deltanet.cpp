@@ -1,4 +1,8 @@
 #include "qwen3_next_gated_deltanet.hpp"
+#ifdef INFINILM_NT_EXPERTS
+#include "nt_expert_epilogue.h"
+#include "../../layers/linear/dense.hpp"
+#endif
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../weights/weights.hpp"
 #include "execution/submit.hpp"
@@ -265,6 +269,53 @@ Qwen3NextGatedDeltaNet::Qwen3NextGatedDeltaNet(
     }
 }
 
+void Qwen3NextGatedDeltaNet::process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) {
+#ifdef INFINILM_NT_EXPERTS
+    using namespace infinilm::runtime;
+    runtime.assertOwnerThread();
+    packed_decode_weight_ = {};
+    if (pre_transpose || device_.type() != Device::Type::kIluvatar || runtime.device() != device_
+        || local_key_dim_ != 256 || local_value_dim_ != 512 || local_num_value_heads_ != 4
+        || runtime.graphCaptureState() != infinilm::execution::graph::GraphManager::CaptureState::kInactive) {
+        return;
+    }
+    const std::array<const nn::BaseLinear *, 4> projections{
+        in_proj_qkv_.get(), in_proj_z_.get(), in_proj_a_.get(), in_proj_b_.get()};
+    constexpr std::array<size_t, 4> widths{1024, 512, 4, 4};
+    constexpr size_t packed_width = widths[0] + widths[1] + widths[2] + widths[3];
+    std::array<Tensor, 4> weights, destinations;
+    for (size_t i = 0; i < projections.size(); ++i) {
+        const auto &linear = *projections[i];
+        if (linear.get_quantization()->get_quant_scheme() != quantization::QuantScheme::NONE
+            || linear.has_bias() || linear.alpha() != 1.0f || linear.output_dtype() != DataType::kBFloat16) {
+            return;
+        }
+        weights[i] = linear.weight();
+        if (!weights[i] || weights[i]->ndim() != 2 || weights[i]->size(0) != widths[i]
+            || weights[i]->size(1) != 2048 || weights[i]->dtype() != DataType::kBFloat16
+            || weights[i]->device() != device_ || !weights[i]->is_contiguous()) {
+            return;
+        }
+    }
+    auto packed = Tensor::empty(runtime, {packed_width, 2048}, DataType::kBFloat16);
+    size_t offset = 0;
+    for (size_t i = 0; i < widths.size(); ++i) {
+        destinations[i] = packed->narrow({{0, offset, widths[i]}});
+        offset += widths[i];
+    }
+    try {
+        for (size_t i = 0; i < weights.size(); ++i) {
+            destinations[i]->copy_from(runtime, weights[i]);
+        }
+        runtime.syncStream();
+        packed_decode_weight_ = std::move(packed);
+    } catch (...) {
+        try { runtime.syncStream(); } catch (...) { std::terminate(); }
+        throw;
+    }
+#endif
+}
+
 infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
     const infinilm::runtime::Tensor &hidden_states,
     const infinilm::global_state::ForwardContext &forward_context) const {
@@ -282,19 +333,35 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
     size_t batch_size = shape[0];
     size_t seq_len = shape[1];
 
-    auto qkv = in_proj_qkv_->forward(runtime, hidden_states_mutable);
-    auto z = in_proj_z_->forward(runtime, hidden_states_mutable);
-    auto a = in_proj_a_->forward(runtime, hidden_states_mutable);
-    auto b = in_proj_b_->forward(runtime, hidden_states_mutable);
-
     const auto &mamba_metadata = forward_context.mamba_metadata;
+    const bool is_decode = mamba_metadata.input_offsets.value()->shape()[0] - 1 == seq_len;
+    infinilm::runtime::Tensor qkv, z, a, b;
+#ifdef INFINILM_NT_EXPERTS
+    if (packed_decode_weight_ && is_decode && batch_size == 1 && seq_len == 1
+        && !runtime.isGraphRecording() && hidden_states->is_contiguous()
+        && hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16) {
+        auto packed = layers::linear::dense_projection(runtime, hidden_states, packed_decode_weight_, std::nullopt);
+        const size_t qkv_width = 2 * local_key_dim_ + local_value_dim_;
+        const size_t a_offset = qkv_width + local_value_dim_;
+        qkv = packed->narrow({{2, 0, qkv_width}})->contiguous(runtime);
+        z = packed->narrow({{2, qkv_width, local_value_dim_}})->contiguous(runtime);
+        a = packed->narrow({{2, a_offset, local_num_value_heads_}});
+        b = packed->narrow({{2, a_offset + local_num_value_heads_, local_num_value_heads_}});
+        INFINILM_TRACE_OP(DeltaNetPackedDecodeProjection, packed);
+    } else
+#endif
+    {
+        qkv = in_proj_qkv_->forward(runtime, hidden_states_mutable);
+        z = in_proj_z_->forward(runtime, hidden_states_mutable);
+        a = in_proj_a_->forward(runtime, hidden_states_mutable);
+        b = in_proj_b_->forward(runtime, hidden_states_mutable);
+    }
 
     auto conv_qkv = this->conv1d_->forward(qkv, forward_context);
 
     auto q = conv_qkv->narrow({{2, 0, local_key_dim_}});
     auto k = conv_qkv->narrow({{2, local_key_dim_, local_key_dim_}});
     auto v = conv_qkv->narrow({{2, local_key_dim_ * 2, local_value_dim_}});
-    bool is_decode = mamba_metadata.input_offsets.value()->shape()[0] - 1 == seq_len;
     infinilm::runtime::Tensor delta_out;
     if (is_decode) {
         auto ssm_state = forward_context.ssm_state_vec[layer_idx_];
@@ -429,6 +496,22 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
     auto delta_out_2d = delta_out->as_strided(
         {batch_size * seq_len * local_num_value_heads_, value_head_dim_},
         {static_cast<infinilm::runtime::Stride>(value_head_dim_), 1});
+#ifdef INFINILM_NT_EXPERTS
+    if (is_decode && runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
+        && !runtime.isGraphRecording() && local_num_value_heads_ == 4 && value_head_dim_ == 128
+        && delta_out_2d->size(0) > 0 && delta_out_2d->size(0) <= 128
+        && delta_out_2d->dtype() == infinilm::runtime::DataType::kBFloat16
+        && z->dtype() == delta_out_2d->dtype() && z->numel() == delta_out_2d->numel()
+        && z->is_contiguous() && norm_->weight()->is_contiguous() && norm_->dtype() == z->dtype()) {
+        auto gated = infinilm::runtime::Tensor::empty(runtime, z->shape(), z->dtype());
+        const auto rc = infinilm_nt_delta_norm(runtime.device().index(), runtime.stream(),
+            delta_out_2d->size(0), static_cast<float>(norm_->eps()), delta_out_2d->data(), z->data(),
+            norm_->weight()->data(), gated->data());
+        if (rc != 0) throw std::runtime_error("NineToothed gated normalization launch failed: " + std::to_string(rc));
+        INFINILM_TRACE_OP(NineToothedDeltaGatedNorm, gated);
+        return out_proj_->forward(runtime, gated);
+    }
+#endif
     auto v_norm_2d = norm_->forward(runtime, delta_out_2d);
     auto v_norm = v_norm_2d->as_strided(
         {batch_size, seq_len, local_value_dim_},

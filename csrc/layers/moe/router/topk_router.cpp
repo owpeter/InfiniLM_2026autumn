@@ -111,6 +111,14 @@ TopKRouter::TopKRouter(infinilm::runtime::Runtime &runtime,
     }
 }
 
+infinilm::runtime::Tensor TopKRouter::normalized_softmax_weight(size_t experts, size_t top_k) const {
+    if (router_backend_ != TopKRouterBackend::Softmax || !norm_topk_prob_ || use_correction_bias_
+        || moe_softcapping_ != 0.0f || num_experts_ != experts || num_experts_per_tok_ != top_k) {
+        return {};
+    }
+    return weight_.tensor();
+}
+
 std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> TopKRouter::forward(
     infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const {
     ASSERT(hidden_states->ndim() == 2);

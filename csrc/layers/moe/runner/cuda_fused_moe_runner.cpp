@@ -4,6 +4,9 @@
 #include "runtime/runtime.hpp"
 
 #include "cuda_fused_moe_runner_fail_stop.hpp"
+#ifdef INFINILM_NT_EXPERTS
+#include "../../../models/qwen3_next/nt_expert_epilogue.h"
+#endif
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -107,8 +110,60 @@ CombineInput CudaFusedMoeRunner::run(infinilm::runtime::Runtime &runtime,
     // Keep the routing/input owners alive throughout exception cleanup.
     // Owner/device prechecks above deliberately remain outside this catch.
     CudaFusedMoeRunnerInput runner_input;
+#ifdef INFINILM_NT_EXPERTS
+    infinilm::runtime::Tensor prompt_scratch;
+#endif
     const bool recording = runtime.isGraphRecording();
     try {
+#ifdef INFINILM_NT_EXPERTS
+        const auto &hidden = dispatch_output.hidden_states;
+        const auto &topk = dispatch_output.topk_output;
+        const auto &ids = topk.topk_ids;
+        const auto &scores = topk.topk_weights;
+        using infinilm::runtime::DataType;
+        if (!recording && runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
+            && dispatch_output.format == DispatchOutputFormat::Standard && !dispatch_output.expert_map
+            && !dispatch_output.hidden_states_scale && !weights.packed_b13 && !weights.packed_b2
+            && num_local_experts_ == 512 && intermediate_size_per_partition_ == 64 && hidden_size_ == 2048
+            && hidden->ndim() == 2 && hidden->size(0) > 0
+            && (hidden->size(0) <= kMaxDirectTpExpertTokens
+                || (nt_tp_prompt::supports(hidden->size(0)) && align_block_size_ == 16))
+            && hidden->size(1) == 2048
+            && hidden->dtype() == DataType::kBFloat16 && hidden->is_contiguous()
+            && ids->ndim() == 2 && ids->size(0) == hidden->size(0) && ids->size(1) == 10
+            && ids->dtype() == DataType::kInt32 && ids->is_contiguous()
+            && same_device(scores, runtime.device()) && scores->shape() == ids->shape()
+            && scores->dtype() == DataType::kFloat32 && scores->is_contiguous()
+            && weights.has_packed_dense_weights() && weights.packed_w13->is_contiguous()
+            && weights.packed_w2->is_contiguous()) {
+            check_packed_weight_tensor(weights.packed_w13, "w13", runtime.device(), hidden->dtype(), {512, 128, 2048});
+            check_packed_weight_tensor(weights.packed_w2, "w2", runtime.device(), hidden->dtype(), {512, 2048, 64});
+            ensure_tensor(runtime, workspace.fused_moe_output, hidden->shape(), hidden->dtype(), runtime.device());
+            workspace.fused_moe_output_tokens_capacity = hidden->size(0);
+            if (nt_tp_prompt::supports(hidden->size(0))) {
+                runner_input = prepare_runner_input(runtime, dispatch_output, workspace);
+                const auto &routing = runner_input.routing_metadata;
+                // A prompt workspace is shared by successive layer launches through the Runtime memory pool.
+                const nt_tp_prompt::Layout layout(hidden->size(0));
+                prompt_scratch = infinilm::runtime::Tensor::empty(runtime, {layout.scratch_elements()}, hidden->dtype());
+                const int rc = infinilm_nt_tp_grouped(runtime.device().index(), runtime.stream(), hidden->size(0), hidden->data(),
+                    weights.packed_w13->data(), weights.packed_w2->data(), scores->data(), routing.sorted_token_ids->data(),
+                    routing.expert_ids->data(), routing.num_tokens_post_padded->data(), prompt_scratch->data(),
+                    workspace.fused_moe_output->data());
+                if (rc) throw std::runtime_error("NineToothed grouped prompt experts failed: " + std::to_string(rc));
+                INFINILM_TRACE_OP(NineToothedGroupedPromptExperts, workspace.fused_moe_output);
+                return {CombineInputFormat::Standard, workspace.fused_moe_output, topk, routing};
+            }
+            ensure_tensor(runtime, workspace.tp_expert_scratch, {ids->numel(), 128 + 2048},
+                          hidden->dtype(), runtime.device());
+            const int rc = infinilm_nt_tp_experts(runtime.device().index(), runtime.stream(), hidden->size(0),
+                hidden->data(), weights.packed_w13->data(), weights.packed_w2->data(), scores->data(),
+                ids->data(), workspace.tp_expert_scratch->data(), workspace.fused_moe_output->data());
+            if (rc) throw std::runtime_error("NineToothed tensor-parallel experts failed: " + std::to_string(rc));
+            INFINILM_TRACE_OP(NineToothedTensorParallelExperts, workspace.fused_moe_output);
+            return {CombineInputFormat::Standard, workspace.fused_moe_output, topk, {}};
+        }
+#endif
         runner_input = prepare_runner_input(runtime, dispatch_output, workspace);
         auto runner_output = run_fused_core(runtime, runner_input, weights, workspace);
         return CombineInput{

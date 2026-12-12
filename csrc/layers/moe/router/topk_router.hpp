@@ -26,6 +26,7 @@ public:
 
     std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> forward(infinilm::runtime::Runtime &runtime,
                                                                              const infinilm::runtime::Tensor &hidden_states) const;
+    infinilm::runtime::Tensor normalized_softmax_weight(size_t experts, size_t top_k) const;
 
 protected:
     infinilm::weights::Weight weight_;
