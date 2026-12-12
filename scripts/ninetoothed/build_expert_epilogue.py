@@ -21,7 +21,7 @@ macadir = Path(os.environ.get('MACA_PATH') or '/opt/maca')
 repo = Path(__file__).resolve().parents[2]
 
 
-def emit_kernel(directory, name, filename, layouts, warps, *kernel_args):
+def emit_kernel(directory, name, filename, layouts, warps, *kernel_args, block_elements=4096):
     source = args.infiniops / 'src/ninetoothed/ops' / filename
     spec = importlib.util.spec_from_file_location(name, source)
     module = importlib.util.module_from_spec(spec)
@@ -34,7 +34,8 @@ def emit_kernel(directory, name, filename, layouts, warps, *kernel_args):
     ninetoothed.build(premake, (((), {}, {'num_warps': warps, 'num_stages': 1,
         'specialization_values': specialization}),), backend='triton', caller='cuda',
         kernel_name=name, output_dir=directory, lazy=False,
-        pipeline=(*passes[:-1], 'ssa.triton.indexed_recurrence', passes[-1]))
+        pipeline=(*passes[:-1], 'ssa.triton.indexed_recurrence', passes[-1]),
+        pass_options={'ssa.triton.indexed_recurrence': {'max_block_elements': block_elements}})
     assert (directory / (name + '.h')).is_file()
 
 
@@ -54,12 +55,22 @@ with TemporaryDirectory(dir=args.output_dir) as temp:
                 ((2048, 1), (10, 1), (2048, 1)), 4, 'sum')
     emit_kernel(build, 'infinilm_packed_shared_router', 'topk_softmax/shared_router.py',
                 ((800, 1), (10, 1), (128, 1), (1, 1), (10, 1)), 1)
+    grouped = 'moe_fused_dense/grouped.py'
+    prompt = 'moe_fused_dense/tp_grouped.py'
+    emit_kernel(build, 'infinilm_tp_prompt_map', grouped, ((1,), (1,), (10, 1), (1,)), 4, 'map')
+    emit_kernel(build, 'infinilm_tp_prompt_gate', prompt,
+                ((2048, 1), (524288, 2048, 1), (1,), (1,), (1,), (128, 1)), 4, 'gate')
+    emit_kernel(build, 'infinilm_tp_prompt_down', prompt,
+                ((128, 1), (262144, 128, 1), (1,), (1,), (2048, 1)), 4, 'down', block_elements=8192)
+    emit_kernel(build, 'infinilm_tp_prompt_sum', grouped,
+                ((2048, 1), (10, 1), (10, 1), (2048, 1)), 4, 'sum')
     library = build / 'libinfinilm_nt_experts.so'
     sources = sorted(p for p in build.glob('*.cpp') if not p.name.endswith('.tmp.cpp'))
     assert sources and (build/'infinilm_moe_shared_epilogue.h').is_file()
     subprocess.run([shutil.which('mxcc') or 'mxcc', '-x', 'maca', '-std=c++17', '-O3', '-shared', '-fPIC',
         '-I'+str(build), '-I'+str(repo/'csrc/models/qwen3_next'), '-I'+str(macadir/'tools/cu-bridge/include'),
         *map(str, sources), str(Path(__file__).with_name('expert_bridge.cpp')),
+        str(Path(__file__).with_name('tp_prompt_bridge.cpp')),
         '-L'+str(macadir/'lib'), '-lruntime_cu', '-lmcruntime', '-Wl,-z,defs',
         '-Wl,-soname,libinfinilm_nt_experts.so', '-o', str(library)], check=True)
     library.replace(args.output_dir / library.name)
