@@ -5,24 +5,26 @@
 #include "infinilm_tp_prompt_sum.h"
 #include <cuda_runtime.h>
 
-extern "C" int infinilm_nt_tp_prompt(int device, void* stream, const void* hidden,
+extern "C" int infinilm_nt_tp_grouped(int device, void* stream, std::uint64_t tokens, const void* hidden,
         const void* w13, const void* w2, const void* scores, const void* sorted,
         const void* experts, const void* total, void* scratch, void* output) {
     using namespace infinilm::nt_tp_prompt;
+    if (!supports(tokens)) return -1;
     if (!hidden || !w13 || !w2 || !scores || !sorted || !experts || !total || !scratch || !output) return -1;
     const auto status = cudaSetDevice(device);
     if (status != cudaSuccess) return static_cast<int>(status);
-    std::uint64_t hidden_shape[]{kTokens, 2048}, route_shape[]{kTokens, 10};
+    const Layout layout(tokens);
+    std::uint64_t hidden_shape[]{tokens, 2048}, route_shape[]{tokens, 10};
     std::uint64_t w13_shape[]{512, 256, 2048}, w2_shape[]{512, 2048, 128};
-    std::uint64_t sorted_shape[]{kSorted}, expert_shape[]{kBlocks}, scalar_shape[]{1}, map_shape[]{kMapGrid};
-    std::uint64_t activated_shape[]{kRows, 128}, projected_shape[]{kRows, 2048};
+    std::uint64_t sorted_shape[]{layout.sorted}, expert_shape[]{layout.blocks}, scalar_shape[]{1}, map_shape[]{layout.map_grid};
+    std::uint64_t activated_shape[]{layout.rows(), 128}, projected_shape[]{layout.rows(), 2048};
     std::int64_t hidden_strides[]{2048, 1}, route_strides[]{10, 1}, flat_stride[]{1}, activation_strides[]{128, 1};
     std::int64_t w13_strides[]{524288, 2048, 1}, w2_strides[]{262144, 128, 1};
 
     auto* positions_data = static_cast<std::int32_t*>(scratch);
-    auto* map_data = positions_data + kPairs;
-    auto* activated_data = reinterpret_cast<std::uint16_t*>(map_data + kMapGrid);
-    auto* projected_data = activated_data + kRows * 128;
+    auto* map_data = positions_data + layout.pairs;
+    auto* activated_data = reinterpret_cast<std::uint16_t*>(map_data + layout.map_grid);
+    auto* projected_data = activated_data + layout.rows() * 128;
     NineToothedTensor positions{positions_data, route_shape, route_strides};
     NineToothedTensor activated{activated_data, activated_shape, activation_strides};
     NineToothedTensor projected{projected_data, projected_shape, hidden_strides};

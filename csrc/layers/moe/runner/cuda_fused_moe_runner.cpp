@@ -126,7 +126,8 @@ CombineInput CudaFusedMoeRunner::run(infinilm::runtime::Runtime &runtime,
             && !dispatch_output.hidden_states_scale && !weights.packed_b13 && !weights.packed_b2
             && num_local_experts_ == 512 && intermediate_size_per_partition_ == 128 && hidden_size_ == 2048
             && hidden->ndim() == 2 && hidden->size(0) > 0
-            && (hidden->size(0) <= kMaxDirectTpExpertTokens || (hidden->size(0) == nt_tp_prompt::kTokens && align_block_size_ == 16))
+            && (hidden->size(0) <= kMaxDirectTpExpertTokens
+                || (nt_tp_prompt::supports(hidden->size(0)) && align_block_size_ == 16))
             && hidden->size(1) == 2048
             && hidden->dtype() == DataType::kBFloat16 && hidden->is_contiguous()
             && ids->ndim() == 2 && ids->size(0) == hidden->size(0) && ids->size(1) == 10
@@ -138,12 +139,13 @@ CombineInput CudaFusedMoeRunner::run(infinilm::runtime::Runtime &runtime,
             check_packed_weight_tensor(weights.packed_w13, "w13", runtime.device(), hidden->dtype(), {512, 256, 2048});
             check_packed_weight_tensor(weights.packed_w2, "w2", runtime.device(), hidden->dtype(), {512, 2048, 128});
             ensure_tensor(runtime, workspace.fused_moe_output, hidden->shape(), hidden->dtype(), runtime.device());
-            if (hidden->size(0) == nt_tp_prompt::kTokens) {
+            if (nt_tp_prompt::supports(hidden->size(0))) {
                 runner_input = prepare_runner_input(runtime, dispatch_output, workspace);
                 const auto &routing = runner_input.routing_metadata;
                 // A prompt workspace is shared by successive layer launches through the Runtime memory pool.
-                prompt_scratch = infinilm::runtime::Tensor::empty(runtime, {nt_tp_prompt::kScratchElements}, hidden->dtype());
-                const int rc = infinilm_nt_tp_prompt(runtime.device().index(), runtime.stream(), hidden->data(),
+                const nt_tp_prompt::Layout layout(hidden->size(0));
+                prompt_scratch = infinilm::runtime::Tensor::empty(runtime, {layout.scratch_elements()}, hidden->dtype());
+                const int rc = infinilm_nt_tp_grouped(runtime.device().index(), runtime.stream(), hidden->size(0), hidden->data(),
                     weights.packed_w13->data(), weights.packed_w2->data(), scores->data(), routing.sorted_token_ids->data(),
                     routing.expert_ids->data(), routing.num_tokens_post_padded->data(), prompt_scratch->data(),
                     workspace.fused_moe_output->data());

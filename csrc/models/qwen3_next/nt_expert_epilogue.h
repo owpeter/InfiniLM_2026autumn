@@ -20,14 +20,31 @@ extern "C" int infinilm_nt_tp_experts(int device, void* stream, std::uint64_t to
         void* scratch, void* output);
 
 namespace infinilm::nt_tp_prompt {
-inline constexpr std::uint64_t kTokens = 512, kPairs = kTokens * 10;
-inline constexpr std::uint64_t kBound = kPairs + 513 * 15;
-inline constexpr std::uint64_t kSorted = (kBound + 3) / 4 * 4;
-inline constexpr std::uint64_t kBlocks = (kBound + 15) / 16, kRows = kBlocks * 16;
-inline constexpr std::uint64_t kMapGrid = (kSorted + 255) / 256 * 256;
-inline constexpr std::uint64_t kScratchElements = 2 * (kPairs + kMapGrid) + kRows * (128 + 2048);
+// Limit the grouped path to short prompts. Large dense groups benefit from
+// the native GEMM provider, particularly when routing is concentrated.
+inline constexpr std::uint64_t kMaxTokens = 1024;
+inline constexpr bool supports(std::uint64_t tokens) {
+    return tokens > kMaxDirectTpExpertTokens && tokens <= kMaxTokens;
 }
 
-extern "C" int infinilm_nt_tp_prompt(int device, void* stream, const void* hidden,
+// Mirrors prepare_runner_input for 512 local experts and 16-row blocks.
+// The extra expert is the sentinel. Positions and the map grid are int32,
+// followed by BF16 activated and projected rows in the same allocation.
+struct Layout {
+    std::uint64_t pairs, sorted, blocks, map_grid;
+    explicit constexpr Layout(std::uint64_t tokens)
+        : pairs(tokens * 10),
+          sorted((pairs + 513 * 15 + 3) / 4 * 4),
+          blocks((pairs + 513 * 15 + 15) / 16),
+          map_grid((sorted + 255) / 256 * 256) {}
+    constexpr std::uint64_t rows() const { return blocks * 16; }
+    constexpr std::uint64_t scratch_elements() const {
+        return 2 * (pairs + map_grid) + rows() * (128 + 2048);
+    }
+};
+static_assert((kMaxDirectTpExpertTokens + 1) * 10 >= 513);
+}
+
+extern "C" int infinilm_nt_tp_grouped(int device, void* stream, std::uint64_t tokens, const void* hidden,
         const void* w13, const void* w2, const void* scores, const void* sorted,
         const void* experts, const void* total, void* scratch, void* output);
