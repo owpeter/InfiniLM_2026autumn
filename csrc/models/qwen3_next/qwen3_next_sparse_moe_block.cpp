@@ -187,13 +187,28 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
         selected_experts,
         infinilm::runtime::Tensor(),
     };
-    auto routed_states = fused_moe_->forward(
-        runtime, hidden_states_reshaped,
-        topk_output,
-        experts_->moe_weights());
-
-    auto shared_states = intermediate ? shared_expert_->down_proj_->forward(runtime, intermediate)
-                                      : shared_expert_->forward(runtime, hidden_states);
+    infinilm::runtime::Tensor routed_states, shared_states;
+#ifdef INFINILM_NT_EXPERTS
+    const auto &down = *shared_expert_->down_proj_;
+    if (intermediate && down.get_quantization()->get_quant_scheme() == quantization::QuantScheme::NONE
+        && !down.has_bias() && down.alpha() == 1.0f && down.output_dtype() == intermediate->dtype()
+        && down.weight() && down.weight()->shape() == infinilm::runtime::Shape{2048, 64}
+        && down.weight()->dtype() == intermediate->dtype() && down.weight()->is_contiguous()) {
+        // Two independent BF16 vectors still get their own sums. Sharing their
+        // allocation eliminates a collective and avoids an explicit pack copy.
+        auto paired = infinilm::runtime::Tensor::empty(runtime, {2 * tokens, 2048}, intermediate->dtype());
+        shared_states = paired->narrow({{0, tokens, tokens}})->view(shape);
+        layers::linear::dense_projection(runtime, intermediate, down.weight(), std::nullopt,
+                                         1.0f, intermediate->dtype(), false, shared_states);
+        routed_states = fused_moe_->forward_tp_paired(runtime, hidden_states_reshaped, topk_output,
+                                                      experts_->moe_weights(), paired);
+    } else
+#endif
+    {
+        routed_states = fused_moe_->forward(runtime, hidden_states_reshaped, topk_output, experts_->moe_weights());
+        shared_states = intermediate ? shared_expert_->down_proj_->forward(runtime, intermediate)
+                                     : shared_expert_->forward(runtime, hidden_states);
+    }
     if (!ops_input) {
         auto hidden_states_for_gate = hidden_states;
         ops_input = shared_expert_gate_->forward(runtime, hidden_states_for_gate);

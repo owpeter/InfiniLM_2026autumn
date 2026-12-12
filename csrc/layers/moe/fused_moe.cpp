@@ -2,6 +2,10 @@
 #include <exception>
 
 #include "dispatcher/dispatcher_factory.hpp"
+#ifdef INFINILM_NT_EXPERTS
+#include "dispatcher/standard_dispatcher.hpp"
+#include "../../execution/submit.hpp"
+#endif
 #include "ep/ep_config.hpp"
 #include "runner/cuda_fused_moe_runner.hpp"
 
@@ -94,5 +98,35 @@ infinilm::runtime::Tensor FusedMoE::forward(infinilm::runtime::Runtime &runtime,
     auto combine_input = runner_->run(runtime, dispatch_output, weights, workspace_);
     return dispatcher_->combine(runtime, combine_input, workspace_);
 }
+
+#ifdef INFINILM_NT_EXPERTS
+infinilm::runtime::Tensor FusedMoE::forward_tp_paired(infinilm::runtime::Runtime &runtime,
+                                                      const infinilm::runtime::Tensor &hidden_states,
+                                                      const TopKOutput &topk_output,
+                                                      const MoeWeights &weights,
+                                                      const infinilm::runtime::Tensor &paired) const {
+    using namespace infinilm::runtime;
+    runtime.assertOwnerThread();
+    if (&runtime != runtime_borrowed_ || runtime.isGraphRecording()
+        || !dynamic_cast<StandardDispatcher *>(dispatcher_.get())
+        || !hidden_states || hidden_states->ndim() != 2 || !paired || !paired->is_contiguous()
+        || paired->device() != runtime.device() || paired->dtype() != hidden_states->dtype()
+        || paired->shape() != Shape{2 * hidden_states->size(0), hidden_states->size(1)}) {
+        throw std::invalid_argument("paired experts require eager TP and compatible contiguous outputs");
+    }
+    const auto dispatched = dispatcher_->dispatch(runtime, hidden_states, topk_output, workspace_);
+    auto routed = paired->narrow({{0, 0, hidden_states->size(0)}});
+    workspace_.fused_moe_output = routed;
+    auto combine = runner_->run(runtime, dispatched, weights, workspace_);
+    if (!combine.hidden_states || combine.hidden_states->data() != routed->data()
+        || combine.format != CombineInputFormat::Standard) {
+        throw std::logic_error("TP runner did not preserve the paired expert output");
+    }
+    combine.hidden_states = paired;
+    dispatcher_->combine(runtime, combine, workspace_);
+    INFINILM_TRACE_OP(NineToothedPairedExpertReduction, paired);
+    return routed;
+}
+#endif
 
 } // namespace infinilm::layers::moe

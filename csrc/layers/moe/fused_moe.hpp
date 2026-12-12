@@ -22,6 +22,16 @@ public:
                                       const TopKOutput &topk_output,
                                       const MoeWeights &weights) const;
 
+#ifdef INFINILM_NT_EXPERTS
+    // The second half of paired holds the local shared-expert projection.
+    // Dispatch the local routed projection into the first half, then reduce both.
+    infinilm::runtime::Tensor forward_tp_paired(infinilm::runtime::Runtime &runtime,
+                                                const infinilm::runtime::Tensor &hidden_states,
+                                                const TopKOutput &topk_output,
+                                                const MoeWeights &weights,
+                                                const infinilm::runtime::Tensor &paired) const;
+#endif
+
 private:
     infinilm::runtime::Runtime *runtime_borrowed_{nullptr}; // Borrowed; dispatcher retains legitimate shared owner.
     std::shared_ptr<BaseDispatcher> dispatcher_;
