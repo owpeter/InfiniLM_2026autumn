@@ -300,6 +300,13 @@ CudaFusedMoeRunnerOutput CudaFusedMoeRunner::run_fused_core(infinilm::runtime::R
         bias1,
         bias2);
     INFINILM_TRACE_OP(MoeFusedDense, workspace.fused_moe_output);
+    // A long prefill produces a large transient result per layer. Transfer the
+    // reference to the caller so the next layer can reuse this pool block.
+    if (runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
+        && !runtime.isGraphRecording() && workspace.fused_moe_output_tokens_capacity > 4096) {
+        workspace.fused_moe_output_tokens_capacity = 0;
+        return CudaFusedMoeRunnerOutput{std::move(workspace.fused_moe_output)};
+    }
     return CudaFusedMoeRunnerOutput{
         workspace.fused_moe_output,
     };
