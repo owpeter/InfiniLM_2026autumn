@@ -43,8 +43,10 @@ def emit_kernel(directory, name, filename, layouts, warps, *kernel_args, block_e
 args.output_dir.mkdir(parents=True, exist_ok=True)
 with TemporaryDirectory(dir=args.output_dir) as temp:
     build = Path(temp)
-    emit_kernel(build, 'infinilm_moe_shared_epilogue', 'moe_fused_dense/shared_epilogue.py',
-                ((2048, 1), (2048, 1), (1, 1), (2048, 1)), 4)
+    emit_kernel(build, 'infinilm_moe_shared_gate', 'tp8_epilogue.py',
+                ((2048, 1), (1, 1), (2048, 1)), 4, 'gate')
+    emit_kernel(build, 'infinilm_moe_shared_add', 'tp8_epilogue.py',
+                ((2048, 1), (2048, 1)), 4, 'add')
     emit_kernel(build, 'infinilm_delta_gated_norm', 'rms_norm/gated.py',
                 ((128, 1), (128, 1), (1,), (), (128, 1)), 1)
     expert_source = 'tp8.py'
@@ -67,7 +69,7 @@ with TemporaryDirectory(dir=args.output_dir) as temp:
                 ((2048, 1), (10, 1), (10, 1), (2048, 1)), 4, 'sum')
     library = build / 'libinfinilm_nt_experts.so'
     sources = sorted(p for p in build.glob('*.cpp') if not p.name.endswith('.tmp.cpp'))
-    assert sources and (build/'infinilm_moe_shared_epilogue.h').is_file()
+    assert sources and (build/'infinilm_moe_shared_gate.h').is_file()
     subprocess.run([os.environ.get('CXX', 'g++'), '-std=c++17', '-O3', '-shared', '-fPIC',
         '-I'+str(build), '-I'+str(repo/'csrc/models/qwen3_next'), '-I'+str(sdk/'include'),
         *map(str, sources), str(Path(__file__).with_name('expert_bridge.cpp')),

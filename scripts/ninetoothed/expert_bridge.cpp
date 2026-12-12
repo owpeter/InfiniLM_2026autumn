@@ -1,5 +1,6 @@
 #include "nt_expert_epilogue.h"
-#include "infinilm_moe_shared_epilogue.h"
+#include "infinilm_moe_shared_gate.h"
+#include "infinilm_moe_shared_add.h"
 #include "infinilm_delta_gated_norm.h"
 #include "infinilm_tp_expert_gate.h"
 #include "infinilm_tp_expert_down.h"
@@ -51,9 +52,12 @@ extern "C" int infinilm_nt_expert_epilogue(int device, void* stream, std::uint64
     if (status != cudaSuccess) return static_cast<int>(status);
     std::uint64_t shape[] = {tokens, 2048}, gate_shape[] = {tokens, 1};
     std::int64_t strides[] = {2048, 1}, gate_strides[] = {1, 1};
-    return launch_infinilm_moe_shared_epilogue(stream,
-        {const_cast<void*>(routed), shape, strides}, {const_cast<void*>(shared), shape, strides},
-        {const_cast<void*>(logits), gate_shape, gate_strides}, {output, shape, strides});
+    NineToothedTensor destination{output, shape, strides};
+    int rc = launch_infinilm_moe_shared_gate(stream,
+        {const_cast<void*>(shared), shape, strides},
+        {const_cast<void*>(logits), gate_shape, gate_strides}, destination);
+    if (rc) return rc;
+    return launch_infinilm_moe_shared_add(stream, {const_cast<void*>(routed), shape, strides}, destination);
 }
 
 extern "C" int infinilm_nt_delta_norm(int device, void* stream, std::uint64_t rows, float epsilon,
