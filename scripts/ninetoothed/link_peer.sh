@@ -9,7 +9,7 @@ out=$(realpath "$out")
 sdk=${COREX_HOME:-/usr/local/corex}
 inc="$here/../../csrc/engine/distributed"
 cd "$out"
-python -B - "$aot" "${IX_PEER_PANEL_DIR:-}" "${IX_PEER_BULK_DIR:-}" <<'PY'
+python -B - "$aot" "${IX_PEER_PANEL_DIR:-}" "${IX_PEER_BULK_DIR:-}" "${IX_PEER_GROUP_DIR:-}" <<'PY'
 import hashlib
 import json
 from pathlib import Path
@@ -43,6 +43,22 @@ with open('peer_tiles.inc', 'x') as f:
         for n in names:
             print('    launch_' + n + ',', file=f)
         print('};', file=f)
+    if sys.argv[4]:
+        groups = Path(sys.argv[4]).resolve(strict=True)
+        data = json.loads((groups / 'manifest.json').read_text())
+        tables = {t: [v.replace('sum8_', t + '_') for v in variants] for t in ('quartet', 'halves')}
+        if (data['lower_only'] or data['pitch'] != 2097152 or data['source'] != info['source']
+                or set(data['binaries']) != {n for names in tables.values() for n in names}):
+            raise ValueError("incompatible quartet/halves AOT")
+        for tag, names in tables.items():
+            for n in names:
+                if hashlib.sha256((groups / n / 'probe.so').read_bytes()).hexdigest() != data['binaries'][n]:
+                    raise ValueError(f"invalid {tag} probe {n}")
+                print(f'#include "{groups / n / (n + ".h")}"', file=f)
+            print('static decltype(&launch_' + names[0] + ') const ' + tag + '_kernels[] = {', file=f)
+            for n in names:
+                print('    launch_' + n + ',', file=f)
+            print('};', file=f)
 PY
 flags=()
 case "${IX_PEER_TRANSPORT:-volatile}" in
@@ -96,6 +112,14 @@ if [[ -n ${IX_PEER_BULK_DIR:-} ]]; then
     find "$bulk" -mindepth 2 -maxdepth 2 -name '*.cpp' ! -name '*.tmp.cpp' -path '*/bulk8_*/*' -print0 | \
         xargs -0 -r -P4 -n1 g++ -std=c++17 -O3 -fPIC -I"$sdk/include" -c
 fi
+if [[ -n ${IX_PEER_GROUP_DIR:-} ]]; then
+    [[ ${IX_PEER_TRANSPORT:-} == prompt-pairs* && -z ${IX_PEER_PANEL_DIR:-} && -z ${IX_PEER_BULK_DIR:-} ]]
+    group_dir=$(realpath "$IX_PEER_GROUP_DIR")
+    flags+=(-DIX_PEER_GROUPS)
+    find "$group_dir" -mindepth 2 -maxdepth 2 -name '*.cpp' ! -name '*.tmp.cpp' \
+        \( -path '*/quartet_*/*' -o -path '*/halves_*/*' \) -print0 | \
+        xargs -0 -r -P3 -n1 g++ -std=c++17 -O3 -fPIC -I"$sdk/include" -c
+fi
 if [[ ${IX_PEER_VOCAB:-0} == 1 ]]; then flags+=(-DIX_PEER_VOCAB); fi
 if [[ -n ${IX_PEER_NORM_DIR:-} ]]; then
     norm=$(realpath "$IX_PEER_NORM_DIR")
@@ -147,3 +171,9 @@ if [[ -n ${IX_PEER_BULK_DIR:-} ]]; then
     sha256sum "$bulk/manifest.json" "$here/ix_bulk.h" >> built.sha256
 fi
 cat built.sha256
+if [[ -n ${IX_PEER_GROUP_DIR:-} ]]; then
+    for kind in quartet halves; do
+        test "$(grep -Ec " T launch_${kind}_[0-9]+_[0-9]+$" symbols.txt)" = 6
+    done
+    sha256sum "$group_dir/manifest.json" "$here/ix_groups.h" "$here/ix_group_exchange.cuh" >> built.sha256
+fi

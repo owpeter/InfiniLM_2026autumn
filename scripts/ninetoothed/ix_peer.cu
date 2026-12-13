@@ -13,6 +13,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <new>
+#ifdef IX_PEER_GROUPS
+#include "ix_groups.h"
+#endif
 #include "peer_tiles.inc"
 #if defined(IX_PEER_COREX)
 #include <device/corex_tools.cuh>
@@ -34,6 +37,9 @@ constexpr int lanes = 128;
 constexpr int vocab = 18992;
 #endif
 struct alignas(128) Stage {
+#ifdef IX_PEER_GROUPS
+    ix_groups::Frame groups;
+#endif
 #ifdef IX_PEER_BULK
     ix_bulk::Frame bulk;
 #endif
@@ -624,6 +630,10 @@ int bulk_panels(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint1
 }
 #endif
 
+#ifdef IX_PEER_GROUPS
+#include "ix_group_exchange.cuh"
+#endif
+
 void dispose(Group *g) {
     if (!g) return;
     int prev = -1;
@@ -694,6 +704,9 @@ extern "C" void ix_peer_release(void *group) {
 extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t count,
                            const void *src, void *dst, int variant, int stripes) {
     bool supported = count <= capacity;
+#ifdef IX_PEER_GROUPS
+    supported = supported || ix_groups::eligible(count);
+#endif
 #ifdef IX_PEER_BULK
     supported = supported || ix_bulk::eligible(count);
 #endif
@@ -712,6 +725,10 @@ extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t co
     auto s = static_cast<cudaStream_t>(stream);
     auto *x = static_cast<const std::uint16_t *>(src);
     auto *base = &g->boxes.buffer[rank][epoch & 1u].data[0][0];
+#ifdef IX_PEER_GROUPS
+    if (ix_groups::eligible(count))
+        return group_panels(g->boxes, rank, s, x, static_cast<unsigned>(count), epoch, variant, stripes, dst);
+#endif
 #ifdef IX_PEER_BULK
     if (ix_bulk::eligible(count))
         return bulk_panels(g->boxes, rank, s, x, static_cast<unsigned>(count), epoch, variant, stripes, dst);
