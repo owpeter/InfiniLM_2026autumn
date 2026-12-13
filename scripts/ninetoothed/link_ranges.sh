@@ -5,6 +5,7 @@ src=${1:?InfiniLM checkout}
 aot=${2:?grouped_v4 AOT folder}
 experts=${3:?frozen experts folder}
 out=${4:?new destination}
+mix=${5:-}  # Optional directory of checked ix5_pmix probes.
 sdk=${COREX_HOME:-/usr/local/corex}
 export CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1
 test -f "$aot/plans.inc" && test -f "$experts/libinfinilm_nt_experts.so"
@@ -16,6 +17,31 @@ g++ -O2 -std=c++17 -Wall -Wextra -Werror "${inc[@]}" "$src/scripts/ninetoothed/c
     "${inc[@]}" -x ivcore -c "$src/scripts/ninetoothed/tp8_prompt_ranges.cu" -o "$out/ranges.o"
 mapfile -t objects < "$aot/objects.txt"
 sha256sum "$aot/plans.inc" "${objects[@]}" "$experts/libinfinilm_nt_experts.so" > "$out/inputs.sha256"
+if [[ -n "$mix" ]]; then
+    kernel="$mix/ix5_pmix_20256_2"
+    test -f "$kernel/ix5_pmix_20256_2.h"
+    python -B - "$mix" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+name = "ix5_pmix_20256_2"
+meta = json.loads((root / "manifest.json").read_text())
+if hashlib.sha256((root / name / "probe.so").read_bytes()).hexdigest() != meta["binaries"][name]:
+    raise RuntimeError("Mismatched prompt fold probe")
+PY
+    sources=("$src/scripts/ninetoothed/tp8_prompt_mix.cpp")
+    for f in "$kernel"/*.cpp; do
+        [[ "$f" == *.tmp.cpp ]] || sources+=("$f")
+    done
+    for f in "${sources[@]}"; do
+        obj="$out/${f##*/}.o"
+        g++ -std=c++17 -O3 -fPIC "${inc[@]}" -I"$kernel" -c "$f" -o "$obj"
+        objects+=("$obj")
+    done
+    sha256sum "$mix/manifest.json" "$kernel/probe.so" "${sources[@]}" > "$out/mix.sha256"
+fi
 lib="$out/libinfinilm_nt_prompt.so"
 g++ -shared -fPIC "$out/ranges.o" "${objects[@]}" -L"$sdk/lib64" -L"$experts" \
     -Wl,-z,defs -linfinilm_nt_experts -lcudart -l:libcuda.so.1 -Wl,-rpath,'$ORIGIN' \

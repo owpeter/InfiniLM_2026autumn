@@ -20,6 +20,11 @@
 #include "nt_biv150.h"
 #ifdef INFINILM_NT_PARALLEL_PROMPT
 #include "nt_parallel_prompt.h"
+#ifdef INFINILM_NT_IX_PMIX
+#include "nt_prompt_ranges.h"
+#include <cstdio>
+#include <mutex>
+#endif
 #endif
 #endif
 #include "../../layers/linear/dense.hpp"
@@ -244,13 +249,31 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
                 auto shared = layers::linear::dense_projection(runtime, act, down.weight(), std::nullopt);
                 const nt_prompt::Layout layout(count);
                 auto scratch = Tensor::empty(runtime, {layout.elements()}, DataType::kBFloat16);
-                auto routed = alloc(2048);
-                const int rc = infinilm_nt_parallel_prompt(runtime.device().index(), stream, count,
-                    hidden_states->data(), weights.packed_w13->data(), weights.packed_w2->data(),
-                    scores->data(), ids->data(), scratch->data(), routed->data());
-                if (rc) throw std::runtime_error("TP8 prompt projection: " + std::to_string(rc));
-                const int add = ix_merge(stream, count, routed->data(), shared->data(), logit->data(), mixed->data());
-                if (add) throw std::runtime_error("TP8 local prompt mix: " + std::to_string(add));
+#ifdef INFINILM_NT_IX_PMIX
+                static const bool fuse = [] {
+                    const auto* v = std::getenv("INFINILM_IX_PMIX");
+                    return v && std::strcmp(v, "1") == 0;
+                }();
+                if (fuse && ix_prompt_can_mix(count)) {
+                    const int rc = ix_mixed_prompt(runtime.device().index(), stream, count,
+                        hidden_states->data(), weights.packed_w13->data(), weights.packed_w2->data(),
+                        scores->data(), ids->data(), shared->data(), logit->data(), scratch->data(), mixed->data());
+                    if (rc) throw std::runtime_error("TP8 mixed prompt projection: " + std::to_string(rc));
+                    static std::once_flag logged;
+                    std::call_once(logged, [count] {
+                        std::fprintf(stderr, "[ix-pmix] active %zu rows\n", static_cast<size_t>(count));
+                    });
+                } else
+#endif
+                {
+                    auto routed = alloc(2048);
+                    const int rc = infinilm_nt_parallel_prompt(runtime.device().index(), stream, count,
+                        hidden_states->data(), weights.packed_w13->data(), weights.packed_w2->data(),
+                        scores->data(), ids->data(), scratch->data(), routed->data());
+                    if (rc) throw std::runtime_error("TP8 prompt projection: " + std::to_string(rc));
+                    const int add = ix_merge(stream, count, routed->data(), shared->data(), logit->data(), mixed->data());
+                    if (add) throw std::runtime_error("TP8 local prompt mix: " + std::to_string(add));
+                }
             }
 #endif
             INFINILM_TRACE_OP(NineToothedLocalExperts, mixed);

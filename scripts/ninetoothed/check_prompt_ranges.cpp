@@ -11,6 +11,12 @@
 using namespace ix_grouped;
 
 int main() {
+    for (Count n = 0; n <= infinilm::nt_prompt::kLimit + 1; ++n) {
+        assert(!can_mix(n, nullptr) && !can_mix(n, "v3"));
+        assert(!can_mix(n, "m16ki1a128-extra") && !can_mix(n, "m64ki5a25"));
+        assert(can_mix(n, "m16ki1a128") == (n >= 1024 && n < 2048));
+        assert(can_mix(n, "m64ki5a256") == (n >= 2048 && n <= 16384));
+    }
     Count bounds = 0, cases = 0;
     std::mt19937 random(121204);
     for (Count width : {16, 32, 64}) {

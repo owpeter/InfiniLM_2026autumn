@@ -145,6 +145,9 @@ target("_infinilm")
         if os.getenv("INFINILM_NT_PARALLEL_PROMPT") == "1" then
             add_defines("INFINILM_NT_PARALLEL_PROMPT")
             add_links("infinilm_nt_prompt")
+            if os.getenv("INFINILM_NT_IX_PMIX") == "1" then
+                add_defines("INFINILM_NT_IX_PMIX")
+            end
         end
         if os.getenv("INFINILM_NT_BIV150") == "1" then
             add_defines("INFINILM_NT_BIV150")

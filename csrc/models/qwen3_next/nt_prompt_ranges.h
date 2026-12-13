@@ -20,6 +20,12 @@ inline const char* select(Count n) {
     return n < 128 ? short_plan : n < 2048 ? medium : n < 8192 ? large : longest;
 }
 
+// Only the measured plans have been checked against a two-slice fold.
+inline bool can_mix(Count n, const char* plan) {
+    if (!plan || n < 1024 || n > infinilm::nt_prompt::kLimit) return false;
+    return std::strcmp(plan, n < 2048 ? "m16ki1a128" : "m64ki5a256") == 0;
+}
+
 // rank_pairs initializes a table of rows/16 expert IDs even for larger tiles.
 // Only the first rows/m of those entries are read by the new AOT kernels.
 struct WideLayout {
@@ -42,3 +48,9 @@ using IxPromptPlane = int (*)(void* context, void* stream, unsigned plane,
 extern "C" int ix_visit_prompt_planes(int device, void* stream, std::uint64_t tokens,
         const void* hidden, const void* w13, const void* w2, const void* scores,
         const void* ids, void* scratch, IxPromptPlane consume, void* context);
+
+// Extra entry points in the optional fused prompt build.
+extern "C" int ix_prompt_can_mix(std::uint64_t tokens);
+extern "C" int ix_mixed_prompt(int device, void* stream, std::uint64_t tokens,
+        const void* hidden, const void* w13, const void* w2, const void* scores, const void* ids,
+        const void* shared, const void* logit, void* scratch, void* output);
