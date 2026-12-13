@@ -1,0 +1,82 @@
+// Exercise every dispatch size and the private two-slice address contract.
+#include "nt_prompt_ranges.h"
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <iostream>
+#include <numeric>
+#include <random>
+#include <vector>
+
+using namespace ix_grouped;
+
+int main() {
+    Count bounds = 0, cases = 0;
+    std::mt19937 random(121204);
+    for (Count width : {16, 32, 64}) {
+        for (Count n = min_tokens(width); n <= infinilm::nt_prompt::kLimit; ++n) {
+            WideLayout l(n, width);
+            ++bounds;
+            assert(l.elements() <= Layout(n).elements());
+            assert(l.rows >= l.pairs + 512 * (width - 1) + width && !(l.rows % width));
+            assert(l.sorted >= l.pairs && l.experts >= l.sorted + l.rows);
+            assert(l.offsets >= l.experts + l.rows / 16 && l.total == l.offsets + 512);
+            assert(l.metadata >= l.total + 1 && l.metadata % 64 == 0);
+            for (auto offset : {l.sorted, l.experts, l.offsets, l.total}) assert(offset % 4 == 0);
+        }
+        for (Count n : {65, 127, 128, 129, 511, 512, 1024, 2047, 2048, 8191, 8192, 8193, 16383, 16384}) {
+            if (n < min_tokens(width)) continue;
+            WideLayout l(n, width);
+            for (int mode = 0; mode < 5; ++mode) {
+                ++cases;
+                std::vector<int> order(l.pairs), ids(l.pairs), pos(l.pairs);
+                std::vector<int> sorted(l.rows, 0), experts(l.rows / 16, -1);
+                std::array<int, 512> counts{}, scan{}, offsets{};
+                std::iota(order.begin(), order.end(), 0);
+                std::shuffle(order.begin(), order.end(), random);
+                for (int i : order) {
+                    int e = random() % 512;
+                    if (mode == 1) e = i % 10;
+                    if (mode == 2) e = i < 512 ? i : 0;
+                    if (mode == 3 && i % 7 == 0) e = -1;
+                    if (mode == 4) e = 512;
+                    ids[i] = e;
+                    pos[i] = unsigned(e) < 512 ? counts[e]++ : -1;
+                }
+                for (int e = 0; e < 512; ++e) scan[e] = (counts[e] + width - 1) / width;
+                for (int step = 1; step < 512; step *= 2) {
+                    auto previous = scan;
+                    for (int e = step; e < 512; ++e) scan[e] += previous[e - step];
+                }
+                for (int e = 0; e < 512; ++e) {
+                    int start = e ? scan[e - 1] : 0;
+                    offsets[e] = start * width;
+                    for (int i = start; i < scan[e]; ++i) experts.at(i) = e;
+                }
+                assert((scan[511] + 1) * width <= l.rows);
+                for (int i : order) {
+                    if (pos[i] < 0) pos[i] = l.rows - 1;
+                    else sorted.at(pos[i] += offsets[ids[i]]) = i;
+                }
+                for (int i : order) {
+                    int expert = experts.at(pos[i] / width);
+                    if (unsigned(ids[i]) >= 512) assert(expert == -1);
+                    else assert(expert == ids[i] && sorted.at(pos[i]) == i);
+                    // Half-width temporary uses packed rows. The weight and final
+                    // output views retain their full pitch even in the second half.
+                    for (int col : {0, 1023, 1024, 2047}) {
+                        int offset = col % 1024, start = col - offset;
+                        Count tmp = l.metadata * 2 + l.rows * 64 + pos[i] * 1024 + offset;
+                        assert(tmp < l.elements());
+                        if (expert >= 0) assert(start * 64 + expert * 131072 + offset * 64
+                                                == (expert * 2048 + col) * 64);
+                        assert(start + i / 10 * 2048 + offset == i / 10 * 2048 + col);
+                    }
+                }
+            }
+            std::cout << "n=" << n << " M=" << width << " used=" << 2 * l.elements()
+                      << " allocated=" << 2 * Layout(n).elements() << '\n';
+        }
+    }
+    std::cout << "PASS " << bounds << " scratch bounds, " << cases << " route cases\n";
+}
