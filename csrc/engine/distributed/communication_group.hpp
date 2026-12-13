@@ -20,6 +20,10 @@ namespace infinilm::engine::distributed {
 void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
                 const infinilm::runtime::Tensor &input, infinicclRedOp_t op,
                 infinicclComm_t communicator);
+#ifdef INFINILM_NT_IX_SCORES
+void gather_model_scores_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
+                          const infinilm::runtime::Tensor &input, infinicclComm_t communicator);
+#endif
 void allgather_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
                 const infinilm::runtime::Tensor &input, infinicclComm_t communicator);
 void reduce_scatter_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,

@@ -8,3 +8,5 @@ extern "C" int ix_peer_create(const int *devices, void **group);
 extern "C" void ix_peer_release(void *group);
 extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t count,
                            const void *src, void *dst, int variant, int stripes);
+extern "C" int ix_peer_vocab(void *group, int rank, void *stream, std::uint64_t rows,
+                             const void *src, void *dst, int stripes);

@@ -5,7 +5,7 @@
 // ranks must exchange bank i+1 after finishing all reads from i on their
 // streams. No completion of one word implies completion of a different word.
 #pragma once
-#if defined(__CUDACC__) || defined(__CUDA__) || defined(__IVCOREX__) || defined(IX_PEER_PAIRS)
+#if defined(__CUDACC__) || defined(__CUDA__) || defined(__IVCOREX__) || defined(IX_PEER_PAIRS) || defined(IX_PEER_VOCAB)
 #define IX_PAIR_INLINE __device__ __forceinline__
 #else
 #define IX_PAIR_INLINE inline

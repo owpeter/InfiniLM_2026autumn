@@ -42,6 +42,7 @@ case "${IX_PEER_TRANSPORT:-volatile}" in
     bypass-trap) flags=(-DIX_PEER_COREX -DIX_PEER_TRAP);;
     *) echo "Unrecognized CoreX transport" >&2; exit 2 ;;
 esac
+if [[ ${IX_PEER_VOCAB:-0} == 1 ]]; then flags+=(-DIX_PEER_VOCAB); fi
 printf '%s\n' "${IX_PEER_TRANSPORT:-volatile}" > transport.txt
 "$sdk/bin/clang++" "${flags[@]}" -std=c++17 -O3 -fPIC -x ivcore --cuda-gpu-arch=ivcore11 --cuda-path="$sdk" \
     -I"$out" -I"$inc" -I"$sdk/include" \
@@ -55,6 +56,7 @@ nm -D libinfinilm_nt_peer.so > symbols.txt
 for symbol in ix_peer_create ix_peer_sum ix_peer_release; do
     grep -E " T $symbol$" symbols.txt
 done
+if [[ ${IX_PEER_VOCAB:-0} == 1 ]]; then grep -E ' T ix_peer_vocab$' symbols.txt; fi
 test "$(grep -Ec ' T launch_sum8_[0-9]+_[0-9]+$' symbols.txt)" = 6
 sha256sum "$aot/manifest.json" "$here/ix_peer.cu" "$here/ix_pair_bits.h" "$inc/nt_ix_peer.h" transport.txt libinfinilm_nt_peer.so > built.sha256
 cat built.sha256

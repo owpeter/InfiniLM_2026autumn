@@ -117,7 +117,11 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward(
             auto w = lm_head_->weight()->narrow({{0, head_rank_ * 18992, 18992}});
             auto part = layers::linear::dense_projection(runtime, hidden_states, w, std::nullopt);
             auto gathered = Tensor::empty(runtime, {1, n, 151936}, hidden_states->dtype());
+#ifdef INFINILM_NT_IX_SCORES
+            engine::distributed::gather_model_scores_(runtime, gathered, part, head_comm_);
+#else
             engine::distributed::allgather_(runtime, gathered, part, head_comm_);
+#endif
             if (n == 1) return {gathered};
             auto result = Tensor::empty(runtime, gathered->shape(), gathered->dtype());
             if (ix_vocab(runtime.stream(), n, gathered->data(), result->data()))

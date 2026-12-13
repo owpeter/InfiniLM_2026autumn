@@ -19,7 +19,13 @@ constexpr int ranks = 8;
 constexpr int capacity = 16 * 2048;
 constexpr int lanes = 128;
 
+#ifdef IX_PEER_VOCAB
+constexpr int vocab = 18992;
+#endif
 struct alignas(128) Stage {
+#ifdef IX_PEER_VOCAB
+    volatile std::uint32_t scores[ranks][33 * (vocab / 2)];
+#endif
     std::uint16_t data[ranks][capacity];
 #ifdef IX_PEER_COLUMNS
     std::uint16_t reduced[capacity / ranks];
@@ -226,8 +232,10 @@ int transport(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint16_
 }
 #endif
 
-#if defined(IX_PEER_PAIRS)
+#if defined(IX_PEER_PAIRS) || defined(IX_PEER_VOCAB)
 #include "ix_pair_bits.h"
+#endif
+#if defined(IX_PEER_PAIRS)
 template<int Stripes, Phase phase>
 __global__ void pairs(Mailboxes peers, int rank, const std::uint16_t *src, unsigned int seq,
                       std::uint16_t *output) {
@@ -274,6 +282,52 @@ int pair_transfer(Mailboxes boxes, int rank, cudaStream_t stream, const std::uin
         case 2: pairs<2, phase><<<ranks * 2, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
         case 4: pairs<4, phase><<<ranks * 4, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
         default: pairs<8, phase><<<ranks * 8, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+#endif
+
+#if defined(IX_PEER_VOCAB)
+// All ranks retain all vocabulary scores. The model's existing NineToothed
+// layout kernel subsequently transposes these rank-major shards back to rows.
+template<int Height, int Stripes>
+__global__ void publish_scores(Mailboxes peers, int rank, const std::uint16_t *src,
+                               std::uint16_t *dst, unsigned int epoch) {
+    constexpr int pitch = vocab / 2;
+    static_assert(Height == 1 || Height == 16);
+    const int other = rank ^ (static_cast<int>(blockIdx.x) / Stripes);
+    const int first = (static_cast<int>(blockIdx.x) % Stripes) * lanes + static_cast<int>(threadIdx.x);
+    auto &local = peers.buffer[rank][epoch & 1u];
+    auto &peer = peers.buffer[other][epoch & 1u];
+    for (int pair = first; pair < pitch; pair += lanes * Stripes) {
+        unsigned int values[Height];
+#pragma unroll
+        for (int i = 0; i < Height; ++i) {
+            const int at = i * vocab + 2 * pair;
+            values[i] = static_cast<unsigned int>(src[at]) | (static_cast<unsigned int>(src[at + 1]) << 16);
+        }
+        if (other != rank) {
+            pair_bits::send(&peer.scores[rank][pair], pitch, values);
+            pair_bits::receive(&local.scores[other][pair], pitch, values);
+        }
+#pragma unroll
+        for (int i = 0; i < Height; ++i) {
+            const int at = (other * Height + i) * vocab + 2 * pair;
+            dst[at] = static_cast<std::uint16_t>(values[i]);
+            dst[at + 1] = static_cast<std::uint16_t>(values[i] >> 16);
+        }
+    }
+}
+
+template<int Height>
+int send_scores(Mailboxes boxes, int rank, cudaStream_t s, const std::uint16_t *x,
+                std::uint16_t *y, unsigned int epoch, int stripes) {
+    switch (stripes) {
+        case 1: publish_scores<Height, 1><<<ranks, lanes, 0, s>>>(boxes, rank, x, y, epoch); break;
+        case 2: publish_scores<Height, 2><<<ranks * 2, lanes, 0, s>>>(boxes, rank, x, y, epoch); break;
+        case 4: publish_scores<Height, 4><<<ranks * 4, lanes, 0, s>>>(boxes, rank, x, y, epoch); break;
+        case 8: publish_scores<Height, 8><<<ranks * 8, lanes, 0, s>>>(boxes, rank, x, y, epoch); break;
+        default: return -3;
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -416,3 +470,19 @@ extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t co
     std::uint64_t shape[]{ranks, count}, output[]{count};
     return kernels[variant](stream, {base, shape, strides}, {dst, output, flat});
 }
+
+#ifdef IX_PEER_VOCAB
+extern "C" int ix_peer_vocab(void *group, int rank, void *stream, std::uint64_t n,
+                             const void *src, void *dst, int stripes) {
+    if (!group || rank < 0 || rank >= ranks || (n != 1 && n != 16)
+        || !src || !dst || src == dst) return -1;
+    auto *g = static_cast<Group *>(group);
+    auto &counter = g->state[rank].sequence;
+    if (counter == ~0u) return -2;
+    auto *x = static_cast<const std::uint16_t *>(src);
+    auto *y = static_cast<std::uint16_t *>(dst);
+    const auto epoch = ++counter;
+    if (n == 1) return send_scores<1>(g->boxes, rank, static_cast<cudaStream_t>(stream), x, y, epoch, stripes);
+    return send_scores<16>(g->boxes, rank, static_cast<cudaStream_t>(stream), x, y, epoch, stripes);
+}
+#endif

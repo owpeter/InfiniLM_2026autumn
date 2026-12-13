@@ -243,6 +243,53 @@ int reducePayload(void *ctx, const void *src, void *dst, std::uint64_t count, in
 }
 #endif
 
+#ifdef INFINILM_NT_IX_SCORES
+int scoreStripes(const char *key) {
+    const auto *value = std::getenv(key);
+    if (!value || std::string(value) == "off") return 0;
+    if (*value && !value[1] && (*value == '1' || *value == '2' || *value == '4' || *value == '8'))
+        return *value - '0';
+    throw std::invalid_argument(std::string("Invalid TP8 score plan ") + key);
+}
+
+bool submitScores(Runtime &runtime, Tensor output, const Tensor &input, infinicclComm_t comm) {
+    using namespace infinilm::runtime;
+    if (runtime.device().type() != Device::Type::kIluvatar || input->dtype() != DataType::kBFloat16
+        || runtime.isGraphRecording()
+        || runtime.graphCaptureState() != infinilm::execution::graph::GraphManager::CaptureState::kInactive
+        || input->ndim() != 3 || input->size(0) != 1 || input->size(2) != 18992
+        || output->ndim() != 3 || output->size(0) != 1 || output->size(2) != 151936
+        || output->size(1) != input->size(1)) return false;
+    const auto n = input->size(1);
+    if (n != 1 && n != 16) return false;
+    static const auto small = scoreStripes("INFINILM_IX_GATHER1");
+    static const auto large = scoreStripes("INFINILM_IX_GATHER16");
+    const auto stripes = n == 1 ? small : large;
+    if (!stripes) return false;
+    auto &ctx = peerState();
+    std::shared_lock<std::shared_mutex> lock(ctx.mutex);
+    if (!ctx.context) return false;
+    const auto it = std::find(ctx.comm.begin(), ctx.comm.end(), comm);
+    if (it == ctx.comm.end()) return false;
+    const int rank = static_cast<int>(it - ctx.comm.begin());
+    if (ctx.device[rank] != runtime.device().index())
+        throw std::logic_error("BI-V150 vocabulary communicator/device mismatch");
+    const auto x = reinterpret_cast<std::uintptr_t>(input->data());
+    const auto y = reinterpret_cast<std::uintptr_t>(output->data());
+    if (x < y + 2 * output->numel() && y < x + 2 * input->numel()) return false;
+    submitNow(runtime, output, input,
+              [=, context = ctx.context](const void *src, void *dst, void *stream) {
+                  if (ix_peer_vocab(context, rank, stream, n, src, dst, stripes)) std::_Exit(86);
+                  return infinicclSuccess;
+              });
+    static std::once_flag reported[2];
+    std::call_once(reported[n == 16], [=] {
+        std::fprintf(stderr, "[ix-scores] active %d x %d\n", static_cast<int>(n), stripes);
+    });
+    return true;
+}
+#endif
+
 bool submitPeers(Runtime &runtime, Tensor output, const Tensor &input, infinicclComm_t communicator) {
     const auto count = input->numel();
     if ((count != 2048 && count != 32768) || input->ndim() < 2
@@ -497,6 +544,19 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
                      });
     INFINILM_TRACE_OP(AllReduce, output);
 }
+
+#ifdef INFINILM_NT_IX_SCORES
+void gather_model_scores_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
+                          const infinilm::runtime::Tensor &input, infinicclComm_t communicator) {
+    validatePair(runtime, output, input, "GatherModelScores");
+    requireCommunicator(communicator);
+    if (submitScores(runtime, output, input, communicator)) {
+        INFINILM_TRACE_OP(AllGather, output);
+        return;
+    }
+    allgather_(runtime, output, input, communicator);
+}
+#endif
 
 void allgather_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
                 const infinilm::runtime::Tensor &input, infinicclComm_t communicator) {
