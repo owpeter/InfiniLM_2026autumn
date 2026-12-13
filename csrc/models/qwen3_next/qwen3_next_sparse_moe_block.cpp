@@ -14,6 +14,12 @@
 
 #ifdef INFINILM_NT_EXPERTS
 #include "nt_expert_epilogue.h"
+#ifdef INFINILM_NT_BIV150
+#include "nt_biv150.h"
+#ifdef INFINILM_NT_PARALLEL_PROMPT
+#include "nt_parallel_prompt.h"
+#endif
+#endif
 #include "../../layers/linear/dense.hpp"
 #include <array>
 #endif
@@ -85,6 +91,10 @@ Qwen3NextSparseMoeBlock::Qwen3NextSparseMoeBlock(
     }
     try {
         pack_router_projection_ = rank_info.tp_size == 8 && ep_config.backend == layers::moe::EPBackend::Disabled;
+#ifdef INFINILM_NT_BIV150
+        if (pack_router_projection_ && runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar)
+            local_comm_ = rank_info.comm;
+#endif
         gate_ = std::make_shared<infinilm::layers::moe::TopKRouter>(runtime, model_config);
         this->bind_child("gate", gate_);
         experts_ = std::make_shared<infinilm::layers::moe::FusedMoeExperts>(runtime, model_config, rank_info, ep_config);
@@ -160,6 +170,78 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
 
     auto shape = hidden_states->shape();
     auto hidden_states_reshaped = hidden_states->view({shape[0] * shape[1], shape[2]});
+
+#ifdef INFINILM_NT_BIV150
+    // Bypass the generic EP dispatcher only for its standard TP8, EP-disabled
+    // layout. The shared gate is replicated, so both local contributions can
+    // be added before a single sum. Rounding changes and must be validated.
+    const auto count = shape[0] * shape[1];
+    const bool direct = count && count <= kMaxDirectTpExpertTokens;
+    bool prompt = false;
+#ifdef INFINILM_NT_PARALLEL_PROMPT
+    prompt = nt_prompt::use_parallel(count);
+#endif
+    if (packed_router_weight_ && local_comm_ && !runtime.isGraphRecording()
+        && ((count <= 16 && direct && ix::enabled(ix::DecodeMix))
+            || (count > 16 && (direct || prompt) && ix::enabled(ix::PromptMix)))
+        && hidden_states->is_contiguous() && shape[2] == 2048
+        && hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16
+        && hidden_states->device() == runtime.device()) {
+        using namespace infinilm::runtime;
+        const auto &weights = experts_->moe_weights();
+        const auto &down = *shared_expert_->down_proj_;
+        const auto dense = [&](const Tensor &t, const Shape &expected) {
+            return t && t->shape() == expected && t->dtype() == DataType::kBFloat16 &&
+                   t->device() == runtime.device() && t->is_contiguous();
+        };
+        if (weights.has_packed_dense_weights() && !weights.packed_b13 && !weights.packed_b2
+            && dense(weights.packed_w13, {512, 128, 2048})
+            && dense(weights.packed_w2, {512, 2048, 64})
+            && down.get_quantization()->get_quant_scheme() == quantization::QuantScheme::NONE
+            && down.output_dtype() == DataType::kBFloat16 && down.alpha() == 1.0f
+            && !down.has_bias() && dense(down.weight(), {2048, 64})) {
+            const auto alloc = [&](size_t cols, DataType dtype = DataType::kBFloat16) {
+                return Tensor::empty(runtime, {count, cols}, dtype);
+            };
+            auto projection = layers::linear::dense_projection(
+                runtime, hidden_states_reshaped, packed_router_weight_, std::nullopt);
+            auto ids = alloc(10, DataType::kInt32);
+            auto scores = alloc(10, DataType::kFloat32);
+            auto act = alloc(64);
+            auto logit = alloc(1);
+            auto mixed = alloc(2048);
+            const int mode = ix::enabled(ix::VectorTopK) ? 2 : ix::enabled(ix::KeyedTopK) ? 1 : 0;
+            auto stream = runtime.stream();
+            const int routing = ix_route(stream, count, projection->data(), ids->data(),
+                                         act->data(), logit->data(), scores->data(), mode);
+            if (routing) throw std::runtime_error("TP8 fused router: " + std::to_string(routing));
+            auto shared = layers::linear::dense_projection(runtime, act, down.weight(), std::nullopt);
+            if (direct) {
+                auto scratch = alloc(10 * ix::scratch_width);
+                const int rc = ix_project(stream, count, hidden_states->data(), weights.packed_w13->data(),
+                    weights.packed_w2->data(), ids->data(), scores->data(), shared->data(), logit->data(),
+                    scratch->data(), mixed->data(), count == 16 && ix::enabled(ix::MatchExperts));
+                if (rc) throw std::runtime_error("TP8 routed projection: " + std::to_string(rc));
+            }
+#ifdef INFINILM_NT_PARALLEL_PROMPT
+            else {
+                const nt_prompt::Layout layout(count);
+                auto scratch = Tensor::empty(runtime, {layout.elements()}, DataType::kBFloat16);
+                auto routed = alloc(2048);
+                const int rc = infinilm_nt_parallel_prompt(runtime.device().index(), stream, count,
+                    hidden_states->data(), weights.packed_w13->data(), weights.packed_w2->data(),
+                    scores->data(), ids->data(), scratch->data(), routed->data());
+                if (rc) throw std::runtime_error("TP8 prompt projection: " + std::to_string(rc));
+                const int add = ix_merge(stream, count, routed->data(), shared->data(), logit->data(), mixed->data());
+                if (add) throw std::runtime_error("TP8 local prompt mix: " + std::to_string(add));
+            }
+#endif
+            INFINILM_TRACE_OP(NineToothedLocalExperts, mixed);
+            engine::distributed::allreduce_(runtime, mixed, mixed, infinicclSum, local_comm_);
+            return mixed->view(shape);
+        }
+    }
+#endif
 
     infinilm::runtime::Tensor routing_weights, selected_experts, intermediate, ops_input;
 #ifdef INFINILM_NT_EXPERTS

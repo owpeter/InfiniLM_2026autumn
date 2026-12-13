@@ -58,6 +58,9 @@ protected:
     std::shared_ptr<infinilm::layers::moe::FusedMoE> fused_moe_;
     std::shared_ptr<Qwen3NextSharedExpert> shared_expert_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> shared_expert_gate_;
+#ifdef INFINILM_NT_BIV150
+    infinicclComm_t local_comm_ = nullptr;
+#endif
     bool pack_router_projection_{false};
     infinilm::runtime::Tensor packed_router_weight_;
 };
