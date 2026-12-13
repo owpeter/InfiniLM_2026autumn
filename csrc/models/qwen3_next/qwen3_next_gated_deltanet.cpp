@@ -618,9 +618,13 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             auto launch = ix_staged;
             auto scratch = ix_staged_size(n, seq_len);
 #ifdef INFINILM_NT_IX_PROMPT_DELTA
+            const auto longest = forward_context.attn_metadata.max_query_length;
+            // A long outlier need not force the whole batch back to
+            // the serial recurrence. Size scratch from total packed rows.
+            const bool skewed = n >= 9 && n <= 16 && longest > 515 && longest <= 1040
+                                && longest <= seq_len && seq_len >= 64 * n && seq_len <= 282 * n;
             if (auto count = ix_ragged_size(n, seq_len)) {
-                const auto longest = forward_context.attn_metadata.max_query_length;
-                if (n == 1 || (longest > 0 && longest <= 515)) {
+                if (n == 1 || (longest > 0 && longest <= 515) || skewed) {
                     launch = ix_ragged;
                     scratch = count;
                 }
@@ -665,6 +669,13 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             }
 #ifdef INFINILM_NT_IX_PROMPT_DELTA
             if (launch == ix_ragged) {
+                if (skewed) {
+                    static std::once_flag reported_skew;
+                    std::call_once(reported_skew, [=] {
+                        std::fprintf(stderr, "[ix-ragged-skew] active %zu requests, %zu tokens, max %zu\n",
+                                     size_t(n), size_t(seq_len), size_t(longest));
+                    });
+                }
                 static std::once_flag reported;
                 std::call_once(reported, [=] {
                     std::fprintf(stderr, "[ix-ragged] active %zu requests, %zu tokens\n", size_t(n), seq_len);
