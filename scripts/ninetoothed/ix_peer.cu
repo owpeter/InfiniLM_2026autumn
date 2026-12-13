@@ -176,6 +176,16 @@ __global__ void columns(Mailboxes peers, int rank, const std::uint16_t *src, uns
             values[i] = input[start + i * stride];
             same = same && values[i] == values[0];
         }
+#ifdef IX_PEER_WARP_RUNS
+        // Keep the dense fallback coalesced even when only some columns
+        // repeat. All lanes enter here because width is a multiple of 128.
+        unsigned int unanimous = same;
+#pragma unroll
+        for (int step = 1; step < warpSize; step <<= 1) {
+            unanimous &= __shfl_xor_sync(0xffffffffffffffffull, unanimous, step);
+        }
+        same = unanimous != 0;
+#endif
         if (other != rank) {
             auto *send = &peer.words[rank][offset + entry];
             auto *recv = &local.words[other][offset + entry];
