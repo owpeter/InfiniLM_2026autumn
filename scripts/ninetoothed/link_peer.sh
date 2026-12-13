@@ -76,9 +76,7 @@ if [[ ${IX_PEER_VOCAB:-0} == 1 ]]; then grep -E ' T ix_peer_vocab$' symbols.txt;
 test "$(grep -Ec ' T launch_sum8_[0-9]+_[0-9]+$' symbols.txt)" = 6
 sha256sum "$aot/manifest.json" "$here/ix_peer.cu" "$here/ix_pair_bits.h" "$inc/nt_ix_peer.h" transport.txt libinfinilm_nt_peer.so > built.sha256
 if [[ -n ${IX_PEER_NORM_DIR:-} ]]; then
-    grep -E ' T ix_peer_sum_norm
-
- symbols.txt
+    grep -E ' T ix_peer_sum_norm$' symbols.txt
     sha256sum "$norm/manifest.json" >> built.sha256
 fi
 cat built.sha256
