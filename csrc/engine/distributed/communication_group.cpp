@@ -177,7 +177,13 @@ PeerPlan peerPlan(const char *key) {
     return {s[0] - '0', s[2] - '0'};
 }
 
+// Wider schedules require a separate 65536-pitch NineToothed table.
+// The first 128 rows retain the original 32768-pitch kernels.
+#ifdef INFINILM_NT_IX_PANEL256
+constexpr int maxPeerRows = 256;
+#else
 constexpr int maxPeerRows = 128;
+#endif
 using RowPlans = std::array<PeerPlan, maxPeerRows + 1>;
 
 struct PeerState {
@@ -329,9 +335,10 @@ bool submitPeers(Runtime &runtime, Tensor output, const Tensor &input, infiniccl
                   return infinicclSuccess;
               });
     if (rows > 16) {
-        static std::once_flag reported;
-        std::call_once(reported, [=] {
-            std::fprintf(stderr, "[ix-peer-prompt] active %zu rows, %dx%d\n",
+        static std::once_flag reported[2];
+        std::call_once(reported[rows > 128], [=] {
+            std::fprintf(stderr, "%s active %zu rows, %dx%d\n",
+                         rows > 128 ? "[ix-peer-panel]" : "[ix-peer-prompt]",
                          static_cast<size_t>(rows), plan.variant, plan.stripes);
         });
     }

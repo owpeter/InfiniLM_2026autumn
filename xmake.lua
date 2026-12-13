@@ -197,6 +197,9 @@ target("_infinilm")
             end
             if os.getenv("INFINILM_NT_IX_PEER") == "1" then
                 add_defines("INFINILM_NT_IX_PEER")
+                if os.getenv("INFINILM_NT_IX_PANEL256") == "1" then
+                    add_defines("INFINILM_NT_IX_PANEL256")
+                end
                 if os.getenv("INFINILM_NT_IX_SUM_NORM") == "1" then
                     add_defines("INFINILM_NT_IX_PEER_NORM")
                 end
