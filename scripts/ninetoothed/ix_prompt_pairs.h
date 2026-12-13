@@ -13,7 +13,12 @@ namespace prompt_pairs {
 constexpr int features = 2048;
 constexpr int ranks = 8;
 constexpr int width = features / ranks;
-constexpr int maximum = 128 * width;
+#ifdef IX_PEER_PANEL256
+constexpr int max_rows = 256;
+#else
+constexpr int max_rows = 128;
+#endif
+constexpr int maximum = max_rows * width;
 constexpr int threads = 128;
 
 constexpr bool eligible(unsigned long long count) {

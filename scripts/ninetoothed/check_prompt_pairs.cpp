@@ -15,7 +15,7 @@ void check() {
     slots.front() = slots.back() = guard;
     std::uint32_t seed = 307;
     unsigned cases = 0;
-    for (int rows = 17; rows <= 128; ++rows) {
+    for (int rows = 17; rows <= max_rows; ++rows) {
         const int shard = rows * width;
         const int pairs = shard / 2;
         assert(eligible(rows * features));
@@ -58,7 +58,7 @@ void check() {
 int main() {
     using namespace prompt_pairs;
     static_assert(!eligible(0) && !eligible(16 * features) && eligible(17 * features));
-    static_assert(!eligible(17 * features + 1) && !eligible(129 * features) && eligible(128 * features));
+    static_assert(!eligible(17 * features + 1) && !eligible((max_rows + 1) * features) && eligible(max_rows * features));
     check<1>();
     check<4>();
     check<8>();

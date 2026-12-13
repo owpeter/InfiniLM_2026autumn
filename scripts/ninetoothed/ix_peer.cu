@@ -18,6 +18,13 @@
 namespace {
 constexpr int ranks = 8;
 constexpr int capacity = 16 * 2048;
+#ifdef IX_PEER_PANEL256
+// Keep the original 32768 stride for the short sum8 and peer-norm AOTs.
+// Large shards use their own 65536-stride table and independent storage.
+constexpr int panel_pitch = 2 * capacity;
+#else
+constexpr int panel_pitch = capacity;
+#endif
 constexpr int lanes = 128;
 
 #ifdef IX_PEER_VOCAB
@@ -32,7 +39,10 @@ struct alignas(128) Stage {
     std::uint16_t reduced[capacity / ranks];
 #endif
 #ifdef IX_PEER_PROMPT_BURST
-    volatile std::uint32_t words[ranks][2 * capacity];
+#ifdef IX_PEER_PANEL256
+    std::uint16_t panels[ranks][panel_pitch];
+#endif
+    volatile std::uint32_t words[ranks][2 * panel_pitch];
 #else
     volatile std::uint32_t words[ranks][capacity];
 #endif
@@ -269,7 +279,7 @@ int transport(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint16_
 #endif
 #ifdef IX_PEER_PROMPT_BURST
 #include "ix_prompt_pairs.h"
-static_assert(capacity == prompt_pairs::maximum && ranks == prompt_pairs::ranks);
+static_assert(panel_pitch == prompt_pairs::maximum && ranks == prompt_pairs::ranks);
 
 // Split once between ranks in flat order. Each thread posts its whole
 // burst before consuming the corresponding peer words. Scatter and gather
@@ -286,7 +296,11 @@ __global__ void prompt_transfer(Mailboxes boxes, int rank, const std::uint16_t *
     auto &local = boxes.buffer[rank][seq & 1u];
     auto &peer = boxes.buffer[other][seq & 1u];
     const auto *input = Gather ? source : source + other * shard;
+#ifdef IX_PEER_PANEL256
+    auto *target = Gather ? out + other * shard : local.panels[other];
+#else
     auto *target = Gather ? out + other * shard : local.data[other];
+#endif
     if (rank == other) {
         if constexpr (!Gather) {
             for (int k = first; k < shard; k += step) target[k] = input[k];
@@ -294,7 +308,7 @@ __global__ void prompt_transfer(Mailboxes boxes, int rank, const std::uint16_t *
         return;
     }
     const int pairs = shard / 2;
-    constexpr int base = Gather ? capacity : 0;
+    constexpr int base = Gather ? panel_pitch : 0;
     for (int i = first; i < pairs; i += burst * step) {
         prompt_pairs::push<burst>(peer.words[rank] + base, input, pairs, i, step);
         prompt_pairs::pull<burst>(local.words[other] + base, target, pairs, i, step);
@@ -587,7 +601,13 @@ extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t co
         int rc = send_prompt<false>(g->boxes, rank, s, x, shard, epoch, stripes, nullptr);
         if (rc) return rc;
         std::uint64_t shape[]{ranks, count / ranks}, output[]{count / ranks};
+#ifdef IX_PEER_PANEL256
+        auto *panel = &g->boxes.buffer[rank][epoch & 1u].panels[0][0];
+        std::int64_t pitch[]{panel_pitch, 1};
+        rc = panel_kernels[variant](stream, {panel, shape, pitch}, {own, output, flat});
+#else
         rc = kernels[variant](stream, {base, shape, strides}, {own, output, flat});
+#endif
         if (rc) return rc;
         return send_prompt<true>(g->boxes, rank, s, own, shard, epoch, stripes, y);
     }

@@ -9,7 +9,7 @@ out=$(realpath "$out")
 sdk=${COREX_HOME:-/usr/local/corex}
 inc="$here/../../csrc/engine/distributed"
 cd "$out"
-python -B - "$aot" <<'PY'
+python -B - "$aot" "${IX_PEER_PANEL_DIR:-}" <<'PY'
 import hashlib
 import json
 from pathlib import Path
@@ -17,7 +17,7 @@ import sys
 root = Path(sys.argv[1])
 info = json.loads((root / 'manifest.json').read_text())
 variants = ['sum8_' + tile for tile in ('64_1', '128_1', '256_1', '512_1', '512_2', '1024_2')]
-assert not info['lower_only'] and set(variants) == set(info['binaries'])
+assert not info['lower_only'] and set(variants) == set(info['binaries']) and info.get('pitch', 32768) == 32768
 with open('peer_tiles.inc', 'x') as f:
     for n in variants:
         assert hashlib.sha256((root / n / 'probe.so').read_bytes()).hexdigest() == info['binaries'][n]
@@ -26,6 +26,21 @@ with open('peer_tiles.inc', 'x') as f:
     for n in variants:
         print('    launch_' + n + ',', file=f)
     print('};', file=f)
+    if sys.argv[2]:
+        wide = Path(sys.argv[2]).resolve(strict=True)
+        data = json.loads((wide / 'manifest.json').read_text())
+        names = [v.replace('sum8_', 'panel8_') for v in variants]
+        if (data['lower_only'] or data['pitch'] != 65536 or set(data['binaries']) != set(names)
+                or data['source'] != info['source']):
+            raise ValueError("prompt table requires a matched 65536-pitch sum8 build")
+        for n in names:
+            if hashlib.sha256((wide / n / 'probe.so').read_bytes()).hexdigest() != data['binaries'][n]:
+                raise ValueError(f"invalid panel probe {n}")
+            print(f'#include "{wide / n / (n + ".h")}"', file=f)
+        print('static decltype(&launch_sum8_64_1) const panel_kernels[] = {', file=f)
+        for n in names:
+            print('    launch_' + n + ',', file=f)
+        print('};', file=f)
 PY
 flags=()
 case "${IX_PEER_TRANSPORT:-volatile}" in
@@ -59,6 +74,13 @@ case "${IX_PEER_TRANSPORT:-volatile}" in
     bypass-trap) flags=(-DIX_PEER_COREX -DIX_PEER_TRAP);;
     *) echo "Unrecognized CoreX transport" >&2; exit 2 ;;
 esac
+if [[ -n ${IX_PEER_PANEL_DIR:-} ]]; then
+    [[ ${IX_PEER_TRANSPORT:-} == prompt-pairs* ]]
+    panel=$(realpath "$IX_PEER_PANEL_DIR")
+    flags+=(-DIX_PEER_PANEL256)
+    find "$panel" -mindepth 2 -maxdepth 2 -name '*.cpp' ! -name '*.tmp.cpp' -path '*/panel8_*/*' -print0 | \
+        xargs -0 -r -P4 -n1 g++ -std=c++17 -O3 -fPIC -I"$sdk/include" -c
+fi
 if [[ ${IX_PEER_VOCAB:-0} == 1 ]]; then flags+=(-DIX_PEER_VOCAB); fi
 if [[ -n ${IX_PEER_NORM_DIR:-} ]]; then
     norm=$(realpath "$IX_PEER_NORM_DIR")
@@ -98,5 +120,9 @@ fi
 if [[ -n ${IX_PEER_NORM_DIR:-} ]]; then
     grep -E ' T ix_peer_sum_norm$' symbols.txt
     sha256sum "$norm/manifest.json" >> built.sha256
+fi
+if [[ -n ${IX_PEER_PANEL_DIR:-} ]]; then
+    test "$(grep -Ec ' T launch_panel8_[0-9]+_[0-9]+$' symbols.txt)" = 6
+    sha256sum "$panel/manifest.json" >> built.sha256
 fi
 cat built.sha256
