@@ -14,17 +14,11 @@
 namespace {
 constexpr int ranks = 8;
 constexpr int capacity = 16 * 2048;
-constexpr int max_stripes = 8;
 constexpr int lanes = 128;
-constexpr int vectors = capacity / 8;
-
-struct alignas(128) Signal {
-    volatile unsigned int ready;
-};
 
 struct alignas(128) Stage {
-    uint4 data[ranks][vectors];
-    Signal signals[ranks][max_stripes];
+    std::uint16_t data[ranks][capacity];
+    volatile std::uint32_t words[ranks][capacity];
 };
 
 struct Mailboxes {
@@ -47,30 +41,36 @@ struct Group {
 // We use two alternating slots: a writer cannot publish round i+2 until
 // every rank has published i+1, after its reduction of i has finished.
 template<int Stripes>
-__global__ void publish(Mailboxes peers, int rank, const uint4 *input, int nvec, unsigned int seq) {
+__global__ void publish(Mailboxes peers, int rank, const std::uint16_t *input, int n, unsigned int seq) {
     const int stripe = static_cast<int>(blockIdx.x) % Stripes;
     const int other = rank ^ (static_cast<int>(blockIdx.x) / Stripes);
     const unsigned int bank = seq & 1u;
     auto &dest = peers.buffer[other][bank];
     auto &local = peers.buffer[rank][bank];
-    for (int i = stripe * lanes + static_cast<int>(threadIdx.x); i < nvec; i += Stripes * lanes)
-        dest.data[rank][i] = input[i];
-    if (other == rank) return;
-    // Every participating writer drains its remote stores before the block
-    // leader sends the ready word. Only local memory is polled.
-    __threadfence_system();
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        dest.signals[rank][stripe].ready = seq;
-        const auto start = clock64();
+    const int first = stripe * lanes + static_cast<int>(threadIdx.x);
+    if (other == rank) {
+        for (int i = first; i < n; i += Stripes * lanes) local.data[other][i] = input[i];
+        return;
+    }
+    // ivcore11 lacks a system-scope membar instruction. Each aligned
+    // 32-bit store carries its own nonzero tag and one BF16 payload.
+    // Never infer completion from a separate flag or from a neighbouring
+    // word. Clear every consumed word so shorter batches and tag wrap are safe.
+    const auto tag = (seq % 65535u + 1u) << 16;
+    for (int i = first; i < n; i += Stripes * lanes)
+        dest.words[rank][i] = tag | static_cast<unsigned int>(input[i]);
+    for (int i = first; i < n; i += Stripes * lanes) {
         unsigned int loops = 0;
-        while (local.signals[other][stripe].ready != seq) {
-            // A missing peer is an error. Never produce a partial answer.
-            if ((++loops & 65535u) == 0 && clock64() - start > 30000000000ull) {
+        auto word = local.words[other][i];
+        while ((word & 0xffff0000u) != tag) {
+            if (++loops == (1u << 27)) {
                 assert(false && "BI-V150 peer rendezvous timed out");
                 return;
             }
+            word = local.words[other][i];
         }
+        local.data[other][i] = static_cast<std::uint16_t>(word);
+        local.words[other][i] = 0;
     }
 }
 
@@ -144,7 +144,7 @@ extern "C" void ix_peer_release(void *group) {
 extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t count,
                            const void *src, void *dst, int variant, int stripes) {
     if (!group || rank < 0 || rank >= ranks || !count || count > capacity || count % 8
-        || !src || !dst || (reinterpret_cast<std::uintptr_t>(src) & 15)
+        || !src || !dst || (reinterpret_cast<std::uintptr_t>(src) & 1)
         || variant < 0 || variant >= static_cast<int>(sizeof(kernels)/sizeof(kernels[0]))
         || (stripes != 1 && stripes != 2 && stripes != 4 && stripes != 8)) return -1;
     auto *g = static_cast<Group *>(group);
@@ -153,8 +153,8 @@ extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t co
     if (counter == ~0u) return -2;
     const unsigned int epoch = ++counter;
     auto s = static_cast<cudaStream_t>(stream);
-    auto *x = static_cast<const uint4 *>(src);
-    const int nv = static_cast<int>(count / 8);
+    auto *x = static_cast<const std::uint16_t *>(src);
+    const int nv = static_cast<int>(count);
     switch (stripes) {
         case 1: publish<1><<<ranks, lanes, 0, s>>>(g->boxes, rank, x, nv, epoch); break;
         case 2: publish<2><<<ranks * 2, lanes, 0, s>>>(g->boxes, rank, x, nv, epoch); break;
