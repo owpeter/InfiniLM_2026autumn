@@ -17,7 +17,12 @@ int main() {
         for (Count n = min_tokens(width); n <= infinilm::nt_prompt::kLimit; ++n) {
             WideLayout l(n, width);
             ++bounds;
-            assert(l.elements() <= Layout(n).elements());
+            for (Count columns : {64, 128, 256}) {
+                const auto anchors = l.rows / width * (1024 / columns);
+                assert(l.rows % width == 0);
+                assert(l.elements() % 2 == 0);
+                assert(l.elements() + 2 * anchors <= Layout(n).elements());
+            }
             assert(l.rows >= l.pairs + 512 * (width - 1) + width && !(l.rows % width));
             assert(l.sorted >= l.pairs && l.experts >= l.sorted + l.rows);
             assert(l.offsets >= l.experts + l.rows / 16 && l.total == l.offsets + 512);

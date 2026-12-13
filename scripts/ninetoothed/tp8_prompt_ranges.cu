@@ -11,6 +11,10 @@ struct Plan {
     decltype(&launch_infinilm_tp_prompt_gate) gate;
     decltype(&launch_infinilm_tp_prompt_down) down;
     decltype(&launch_infinilm_tp_prompt_sum) sum;
+    // Same six tensor ABI as gate. This variant writes only active rows and
+    // the invalid-ID sentinel. The sixth argument describes its work grid.
+    decltype(&launch_infinilm_tp_prompt_gate) active_down = nullptr;
+    int active_columns = 0;
 };
 #include "plans.inc"
 
@@ -53,7 +57,14 @@ extern "C" int ix_grouped_run(const char* name, int device, void* stream, std::u
     if (tokens < min_tokens(plan->width))
         return ix_v3_prompt(device, stream, tokens, hidden, w13, w2, scores, ids, scratch, output);
     const WideLayout l(tokens, plan->width);
-    if (l.elements() > Layout(tokens).elements()) return -2;
+    const auto columns = plan->active_columns;
+    if (!plan->gate || !plan->sum || (plan->down != nullptr) == (plan->active_down != nullptr))
+        return -1;
+    if (plan->active_down ? (columns != 64 && columns != 128 && columns != 256) : columns != 0)
+        return -1;
+    const auto anchors = columns ? l.rows / plan->width * (1024 / columns) : 0;
+    // Layout sizes are expressed in BF16 elements, grid entries are int32.
+    if (l.elements() + 2 * anchors > Layout(tokens).elements()) return -2;
     auto s = static_cast<cudaStream_t>(stream);
     auto base = static_cast<int*>(scratch);
     auto offsets = base + l.offsets;
@@ -90,10 +101,13 @@ extern "C" int ix_grouped_run(const char* name, int device, void* stream, std::u
     if (rc) return rc;
     auto matrix = static_cast<std::uint16_t*>(const_cast<void*>(w2));
     auto y = static_cast<std::uint16_t*>(output);
-    // The same stream finishes the first weighted sum before reusing projected.
+    std::uint64_t grid_shape[]{anchors};
+    NineToothedTensor grid{act + l.rows * (64 + 1024), grid_shape, flat};
+    // Both the projected values and the grid are private to this stream.
     for (int col = 0; col < 2048; col += 1024) {
-        rc = plan->down(stream, activated, {matrix + col * 64, w2_shape, w2_pitch},
-                        experts, total, projected);
+        NineToothedTensor w{matrix + col * 64, w2_shape, w2_pitch};
+        rc = plan->active_down ? plan->active_down(stream, activated, w, experts, total, projected, grid)
+                               : plan->down(stream, activated, w, experts, total, projected);
         if (rc) return rc;
         rc = plan->sum(stream, projected, {base, route_shape, route_pitch},
                        {const_cast<void*>(scores), route_shape, route_pitch}, {y + col, y_shape, pitch});
