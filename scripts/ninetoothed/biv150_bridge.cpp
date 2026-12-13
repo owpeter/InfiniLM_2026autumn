@@ -326,6 +326,35 @@ extern "C" int ix_sliced(void *stream, Count d, Count k, const void *x, const vo
     return fn.sum(stream, p, view(out, 16, d)) ? -3 : 0;
 }
 
+extern "C" Count ix_block_size(Count batch, Count tokens) {
+    return block_fn(batch, tokens).prep ? 144 * tokens : 0;
+}
+
+extern "C" int ix_block(void *stream, Count batch, Count tokens, Count slots,
+                         const void *q, const void *k, const void *v, const void *g, const void *beta,
+                         void *state, const void *offsets, const void *start, const void *end,
+                         void *scratch, void *out, void *final) {
+    auto fn = block_fn(batch, tokens);
+    if (!fn.prep) return 1;
+    if (!batch || tokens % (16 * batch) || !slots || !q || !k || !v || !g || !beta ||
+        !state || !offsets || !start || !end || !scratch || !out || !final || state == final ||
+        scratch == out || scratch == state || out == state || out == final || scratch == final) return -1;
+    auto *buf = static_cast<float *>(scratch);
+    auto scales = view(buf, tokens / 16, 4, 4, 16);
+    auto lower = view(buf + tokens * 16, tokens / 16, 4, 16, 16);
+    auto scores = view(buf + tokens * 80, tokens / 16, 4, 16, 16);
+    auto raw_q = view(q, 1, tokens, 2, 128);
+    auto raw_k = view(k, 1, tokens, 2, 128);
+    auto raw_v = view(v, 1, tokens, 4, 128);
+    raw_q.stride[0] = raw_k.stride[0] = raw_v.stride[0] = tokens * 1024;
+    raw_q.stride[1] = raw_k.stride[1] = raw_v.stride[1] = 1024;
+    if (fn.prep(stream, raw_q, raw_k, view(g, 1, tokens, 4), view(beta, 1, tokens, 4),
+                scales, lower, scores)) return -2;
+    return fn.scan(stream, raw_q, raw_k, raw_v, scales, lower, scores, view(state, slots, 4, 128, 128),
+                   view(offsets, batch + 1), view(start, batch), view(end, batch),
+                   view(out, 1, tokens, 4, 128), view(final, batch, 4, 128, 128)) ? -3 : 0;
+}
+
 extern "C" Count ix_staged_size(Count batch, Count tokens) {
     return staged_fn(batch, tokens).prep ? 516 * tokens : 0;
 }

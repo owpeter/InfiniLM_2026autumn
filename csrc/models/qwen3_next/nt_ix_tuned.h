@@ -15,6 +15,13 @@ std::uint64_t ix_sliced_size(std::uint64_t d, std::uint64_t k);
 int ix_sliced(void *stream, std::uint64_t d, std::uint64_t k, const void *x, const void *w,
               void *scratch, void *out);
 
+// The caller has verified that every sequence consists of whole 16-row blocks.
+std::uint64_t ix_block_size(std::uint64_t batch, std::uint64_t tokens);
+int ix_block(void *stream, std::uint64_t batch, std::uint64_t tokens, std::uint64_t slots,
+             const void *q, const void *k, const void *v, const void *g, const void *beta,
+             void *state, const void *offsets, const void *start, const void *end,
+             void *scratch, void *out, void *final);
+
 std::uint64_t ix_staged_size(std::uint64_t batch, std::uint64_t tokens);
 int ix_staged(void *stream, std::uint64_t batch, std::uint64_t tokens, std::uint64_t slots,
               const void *q, const void *k, const void *v, const void *g, const void *beta,

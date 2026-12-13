@@ -1,6 +1,10 @@
 #include "nt_ix_final_norm.hpp"
 #ifdef INFINILM_NT_IX_TUNED
 #include "nt_ix_tuned.h"
+#ifdef INFINILM_NT_IX_BLOCK
+#include <cstdio>
+#include <mutex>
+#endif
 #endif
 #ifdef INFINILM_NT_IX_HEADS
 #include "nt_ix_heads.h"
@@ -539,7 +543,22 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
                 || batch_size != 1 || local_num_key_heads_ != 2 || local_num_value_heads_ != 4
                 || key_head_dim_ != 128 || value_head_dim_ != 128) return false;
             const auto n = chunk_offsets->numel() - 1;
-            const auto scratch = ix_staged_size(n, seq_len);
+            auto launch = ix_staged;
+            auto scratch = ix_staged_size(n, seq_len);
+#ifdef INFINILM_NT_IX_BLOCK
+            // Both metadata objects borrow the same packed offsets. Only
+            // use complete blocks when every request has the maximum length.
+            const auto &attention = forward_context.attn_metadata;
+            const size_t length = attention.max_query_length;
+            if ((n == 1 || n == 16) && length && !(length % 16) && !(seq_len % n)
+                && seq_len / n == length && attention.input_offsets && *attention.input_offsets
+                && attention.input_offsets.value()->data() == chunk_offsets->data()) {
+                if (auto count = ix_block_size(n, seq_len)) {
+                    launch = ix_block;
+                    scratch = count;
+                }
+            }
+#endif
             if (!scratch) return false;
             const auto raw = [&](const Tensor &t) {
                 return t->dtype() == DataType::kBFloat16 && t->stride(1) == 1024
@@ -557,12 +576,20 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
                 || ssm_state->size(2) != 128 || ssm_state->size(3) != 128) return false;
             auto tmp = Tensor::empty(runtime, {scratch}, DataType::kFloat32);
             auto last = Tensor::empty(runtime, {n, 4, 128, 128}, DataType::kBFloat16);
-            if (ix_staged(runtime.stream(), n, seq_len, ssm_state->size(0),
+            if (launch(runtime.stream(), n, seq_len, ssm_state->size(0),
                           q_delta->data(), k_delta->data(), v_delta->data(), g->data(), beta->data(),
                           ssm_state->data(), chunk_offsets->data(), chunk_initial->data(), chunk_final->data(),
                           tmp->data(), delta_out->data(), last->data())) {
                 throw std::runtime_error("NineToothed staged DeltaNet failed");
             }
+#ifdef INFINILM_NT_IX_BLOCK
+            if (launch == ix_block) {
+                static std::once_flag reported;
+                std::call_once(reported, [=] {
+                    std::fprintf(stderr, "[ix-block] active %zu x %zu\n", size_t(n), length);
+                });
+            }
+#endif
             return true;
         }();
         if (!staged)

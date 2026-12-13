@@ -187,6 +187,54 @@ class Tuning(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_profiles([self.log(*records, receipt)], self.available)
 
+    def test_block_scan_filter(self):
+        a, b, c = "ix5_dfactor_16_1", "ix5_dblock_32_1", "ix5_dsplit_16_1"
+        for key in (a, b, c):
+            folder = self.root / key
+            folder.mkdir()
+            (folder / "probe.so").write_text(key)
+            self.available[key] = folder, sha(folder / "probe.so")
+        def timing(n, rounds=7):
+            return dict(device=n, samples=[[n, n + 1]] * rounds)
+        checks = [dict(edge=tag, checked=True, same=same, pattern="random")
+                  for tag, same in [("1_32", True), ("4_96", True), ("3_192", False)]]
+        checks += [dict(edge="2_160", checked=True, same=False, pattern=flag)
+                   for flag in ("slow", "fast", "keys", "identical", "off")]
+        rows, selected = [], {}
+        for tag in ("1_32", "1_1024", "16_512", "16_16384"):
+            measured = {b: timing(3), c: timing(5), "native": timing(6)}
+            current = "native"
+            if tag.startswith("1_"):
+                measured["staged"] = timing(5.2)
+                current = "staged"
+            else:
+                selected[tag] = [a, c]
+            rows.append(dict(case=tag, checked=True, prep={a: timing(1, 5)},
+                             fastest=[a, b], current=current, measured=measured))
+        info = dict(old=self.digest, new=self.digest)
+        result = dict(complete=True, selected=selected, rejected=[[a, b, "keys"]])
+
+        def load():
+            return read_profiles([self.log(info, *checks, *rows, dict(failed=[a, b]), result)], self.available)
+
+        pick = load()
+        self.assertEqual(pick, {"blocks": selected})
+        self.assertIn("if (n == 16 && t == 16384)", self.emit(pick))
+        for key in ("16_240", "1_17", "2_64", "1_16385"):
+            with self.assertRaises(ValueError):
+                self.emit({"blocks": {key: [a, b]}})
+        selected["1_32"] = [a, b]
+        with self.assertRaises(ValueError):
+            load()
+        del selected["1_32"]
+        rows[-1]["measured"][c]["device"] = 4.9
+        with self.assertRaises(ValueError):
+            load()
+        rows[-1]["measured"][c] = timing(5)
+        checks.pop()
+        with self.assertRaises(ValueError):
+            load()
+
     def test_bad_layout(self):
         add, mm, join, other, prep, scan, gate, down = self.available
         for invalid in ({"sliced": {"dense_16_2048_512": [mm, other]}},

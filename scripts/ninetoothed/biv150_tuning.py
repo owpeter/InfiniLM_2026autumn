@@ -41,6 +41,44 @@ def direct_tiles(records, experts):
     return result
 
 
+def block_tiles(records):
+    """Validate joint timing, including factors. Any failed pair stays excluded."""
+    rows = [r for r in records if "measured" in r]
+    edges = {(r["edge"], r["same"], r["pattern"]) for r in records if r.get("edge") and r["checked"]}
+    required = {("1_32", True, "random"), ("4_96", True, "random"), ("3_192", False, "random")}
+    required.update(("2_160", False, case) for case in ("slow", "fast", "keys", "identical", "off"))
+    if (edges != required or sorted(r["case"] for r in rows) != ["16_16384", "16_512", "1_1024", "1_32"]):
+        raise ValueError("missing block scan shape or numeric edge case")
+    failed = {tuple(r["failed"]) for r in records if "failed" in r}
+    if failed != {(a, b) for a, b, _ in records[-1]["rejected"]}:
+        raise ValueError("incomplete blocked scan rejection log")
+
+    def durations(timings, rounds):
+        for entry in timings.values():
+            samples = entry["samples"]
+            if (len(samples) != rounds or any(not (0 < a < math.inf and 0 < b < math.inf) for a, b in samples)
+                    or sorted(a for a, _ in samples)[rounds // 2] != entry["device"]):
+                raise ValueError("invalid blocked scan timing")
+        return {name: entry["device"] for name, entry in timings.items()}
+
+    table = {}
+    for row in rows:
+        prep, measured = durations(row["prep"], 5), durations(row["measured"], 7)
+        setup = min(prep, key=prep.get)
+        label = row["case"]
+        previous = ["native", "staged"] if label.startswith("1_") else ["native"]
+        reference = min(previous, key=measured.get)
+        if not row["checked"] or reference != row["current"] or setup != row["fastest"][0]:
+            raise ValueError("wrong baseline or factor for block timing")
+        valid = [name for name in measured if (setup, name) not in failed]
+        winner = min(valid, key=measured.get)
+        if measured[reference] > 1.05 * measured[winner]:
+            table[label] = [setup, winner]
+    if table != records[-1]["selected"]:
+        raise ValueError("unverified blocked scan selection")
+    return table
+
+
 def read_profiles(paths, available, experts=None):
     schedules = {}
     for path in paths:
@@ -48,7 +86,12 @@ def read_profiles(paths, available, experts=None):
         if not records or not records[-1].get("complete"):
             raise ValueError(f"missing validation summary in {path}")
         report = records[-1]
-        if "direct" in report:
+        if "new" in records[0] and "rejected" in report:
+            group, choices = "blocks", block_tiles(records)
+            identity = records[0]["new"]
+            if sha(available["ix5_dprep_1_1"][0].parent / "manifest.json") != records[0]["old"]:
+                raise ValueError("staged comparison built with different kernels")
+        elif "direct" in report:
             group, choices = "gemv", direct_tiles(records, experts)
             identity = report["probes"]
         elif "interval" in records[0]:
@@ -147,7 +190,7 @@ def emit_tuning(header, schedules, available, sources, split):
             bound.add(name)
         return int(fields[2])
 
-    if set(schedules) - {"wide", "sliced", "staged", "addnorm", "vocab", "norm_range", "stage_range", "gemv"}:
+    if set(schedules) - {"wide", "sliced", "staged", "addnorm", "vocab", "norm_range", "stage_range", "gemv", "blocks"}:
         raise ValueError("unknown tuning group")
     for op, name in sorted(schedules.get("wide", {}).items()):
         if op not in ("gate", "down"):
@@ -213,6 +256,16 @@ def emit_tuning(header, schedules, available, sources, split):
         bind(scan, "dscan")
         stage_ranges.append((*map(int, tag.split("_")), prep, scan))
 
+    blocks = []
+    for tag, (factor, scan) in sorted(schedules.get("blocks", {}).items()):
+        batch, tokens = map(int, tag.split("_"))
+        family = scan.split("_")[1]
+        if (batch not in (1, 16) or tokens < 16 * batch or tokens > 16384 or tokens % (16 * batch)
+                or family not in ("dblock", "dsplit") or bind(factor, "dfactor") != 16
+                or bind(scan, family) not in (16, 32, 64)):
+            raise ValueError(f"invalid blocked scan {tag}")
+        blocks.append((batch, tokens, factor, scan))
+
     vocab = []
     for tag, (start, finish) in sorted(schedules.get("vocab", {}).items()):
         width = bind(start, "shard")
@@ -223,7 +276,8 @@ def emit_tuning(header, schedules, available, sources, split):
         vocab.append((int(tag), (18992 + width - 1) // width, start, finish))
 
     emit("#define INFINILM_IX_TUNED_LINKED 1")
-    for f, n in (("Norm", 5), ("Parts", 3), ("Combine", 2), ("Prepare", 6), ("Scan", 11)):
+    for f, n in (("Norm", 5), ("Parts", 3), ("Combine", 2), ("Prepare", 6), ("Scan", 11),
+                 ("Factor", 7), ("Chunk", 12)):
         emit(f"using {f}Fn = NineToothedResult (*)(NineToothedStream" + ", NineToothedTensor" * n + ");")
     emit("struct Sliced { unsigned parts; PartsFn mm; CombineFn sum; };")
     emit("struct Staged { PrepareFn prep; ScanFn scan; };")
@@ -242,6 +296,11 @@ def emit_tuning(header, schedules, available, sources, split):
         emit(f"    if (n == {n} && t == {t}) return {{launch_{prep}, launch_{scan}}};")
     for lo, hi, prep, scan in stage_ranges:
         emit(f"    if (n == 1 && t >= {lo} && t <= {hi}) return {{launch_{prep}, launch_{scan}}};")
+    emit("    return {};\n}")
+    emit("struct BlockScan { FactorFn prep; ChunkFn scan; };")
+    emit("inline BlockScan block_fn(unsigned long long n, unsigned long long t) {")
+    for n, t, factor, scan in blocks:
+        emit(f"    if (n == {n} && t == {t}) return {{launch_{factor}, launch_{scan}}};")
     emit("    return {};\n}")
     emit("struct Vocab { unsigned parts; CombineFn shard; CombineFn resolve; };")
     emit("inline Vocab vocab_fn(unsigned long long n) {")
