@@ -1,6 +1,9 @@
 #pragma once
 #ifdef INFINILM_NT_IX_INPUT_PACKET
 #include "nt_ix_input_packet.hpp"
+#ifdef INFINILM_NT_IX_SUBMIT_CLOCK
+#include "nt_ix_packet_trial.hpp"
+#endif
 #include "rank_worker.hpp"
 #include "runtime/runtime.hpp"
 #include <cstdio>
@@ -30,6 +33,13 @@ inline std::optional<Prepared> transfer(infinilm::runtime::Runtime &runtime,
         || input.nsa_owner_snapshot || runtime.device().type() != Device::Type::kIluvatar
         || runtime.graphCaptureState() != execution::graph::GraphManager::CaptureState::kInactive)
         return std::nullopt;
+#ifdef INFINILM_NT_IX_SUBMIT_CLOCK
+    const int arm = mode == 1 ? packet_trial.current() : -1;
+    if (arm >= 0) {
+        packet_trial.count(runtime.device().index(), false);
+        if (!arm) return std::nullopt;
+    }
+#endif
     Prepared prepared{{&input.input_ids, &input.position_ids, &input.slot_mapping,
                        &input.past_sequence_lengths, &input.total_sequence_lengths,
                        &input.input_offsets, &input.cu_seqlens, &input.block_tables,
@@ -75,6 +85,9 @@ inline std::optional<Prepared> transfer(infinilm::runtime::Runtime &runtime,
                      mode == 2 ? "verified" : "active", decode ? "decode" : "prefill",
                      fields[3].count, fields[0].count);
     });
+#ifdef INFINILM_NT_IX_SUBMIT_CLOCK
+    if (arm > 0) packet_trial.count(runtime.device().index(), true);
+#endif
     return prepared;
 }
 } // namespace infinilm::ix_input

@@ -15,6 +15,14 @@
 #include <stdexcept>
 #include <unordered_set>
 
+#if defined(INFINILM_NT_IX_SUBMIT_CLOCK) && defined(INFINILM_NT_IX_INPUT_PACKET)
+// Private diagnostic entry. Neither this switch nor counters are present
+// in a normal TP8 build. Call only after all worker submissions have finished.
+extern "C" __attribute__((visibility("default"))) int ix_packet_trial(int next, std::uint64_t* out) {
+    return infinilm::ix_input::packet_trial.select(next, out);
+}
+#endif
+
 namespace infinilm::engine {
 namespace {
 

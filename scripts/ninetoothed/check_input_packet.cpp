@@ -1,5 +1,7 @@
 #include "../../csrc/engine/nt_ix_input_packet.hpp"
 
+#include "../../csrc/engine/nt_ix_packet_trial.hpp"
+#include <thread>
 #include <cassert>
 #include <iostream>
 #include <random>
@@ -7,6 +9,27 @@
 using namespace infinilm::ix_input;
 
 int main() {
+    std::uint64_t log[16]{};
+    assert(packet_trial.current() == -1);
+    assert(packet_trial.select(-2, log) == -2 && packet_trial.select(0, nullptr) == -2);
+    assert(packet_trial.select(0, log) == -1);
+    for (int next : {1, 1, 0, -1}) {
+        const int old = packet_trial.current();
+        std::array<std::thread, 8> workers;
+        for (unsigned i = 0; i < workers.size(); ++i) workers[i] = std::thread([i] {
+            for (int step = 0; step < 4096; ++step) {
+                packet_trial.count(i, false);
+                if (packet_trial.current() == 1) packet_trial.count(i, true);
+            }
+        });
+        for (auto &worker : workers) worker.join();
+        assert(packet_trial.select(next, log) == old);
+        for (int i = 0; i < 16; i += 2) {
+            assert(log[i] == 4096 && log[i+1] == (old ? 4096U : 0U));
+        }
+    }
+    assert(packet_trial.select(-1, log) == -1);
+    for (auto value : log) assert(!value);
     std::mt19937 rng(115);
     int checks = 0;
     for (std::size_t n = 1; n <= max_requests; ++n) {
