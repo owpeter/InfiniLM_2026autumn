@@ -1,6 +1,7 @@
 """Bind only complete and verified BI-V150 schedules into the private bridge."""
 import hashlib
 import json
+import math
 import re
 
 from biv150_intervals import intervals, select_intervals
@@ -10,14 +11,47 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def read_profiles(paths, available):
+def direct_tiles(records, experts):
+    """Verify both halves of the direct GEMV against fresh and reused routes."""
+    summary = records[-1]
+    if not experts or summary["baseline"] != experts:
+        raise ValueError("different baseline expert library")
+    cases = [r for r in records if "rows" in r]
+    if (sorted(r["rows"] for r in cases) != [1, 3, 16, 32]
+            or not all(r["checked"] and 0 <= r["worst"] < 0.1 for r in cases)
+            or not 0 <= summary["max_abs"] < 0.1):
+        raise ValueError("incomplete direct expert numerical tests")
+    result = {}
+    for kind, base in (("direct", "ix_g4k256w1f"), ("suffix", "ix5_sharedv_32_2")):
+        [record] = [r for r in records if r.get("kind") == kind]
+        cold, hot = record["rotating"], record["reused"]
+        if (cold.keys() != hot.keys() or record["baseline"] != base
+                or not all(math.isfinite(t) and t > 0 for mode in (cold, hot) for t in mode.values())):
+            raise ValueError("invalid direct timing")
+        safe = [k for k in cold if cold[k] <= cold[base] * 1.02 and hot[k] <= hot[base] * 1.02]
+        best = min(safe, key=cold.get)
+        ratio = cold[base] / cold[best]
+        if record["fastest"] != best or record["ratio"] != ratio:
+            raise ValueError("unverified direct selection")
+        result[kind] = best if ratio > 1.03 else base
+    if summary["direct"] != list(result.values()):
+        raise ValueError("inconsistent final direct projection")
+    if result["direct"] == "ix_g4k256w1f" or result["suffix"] == "ix5_sharedv_32_2":
+        return {}
+    return result
+
+
+def read_profiles(paths, available, experts=None):
     schedules = {}
     for path in paths:
         records = [json.loads(s) for s in path.read_text().splitlines() if s.startswith("{")]
         if not records or not records[-1].get("complete"):
             raise ValueError(f"missing validation summary in {path}")
         report = records[-1]
-        if "interval" in records[0]:
+        if "direct" in report:
+            group, choices = "gemv", direct_tiles(records, experts)
+            identity = report["probes"]
+        elif "interval" in records[0]:
             group = records[0]["interval"]
             identity = records[0]["probes"]
             choices = select_intervals(group, records[1:-1])
@@ -113,7 +147,7 @@ def emit_tuning(header, schedules, available, sources, split):
             bound.add(name)
         return int(fields[2])
 
-    if set(schedules) - {"wide", "sliced", "staged", "addnorm", "vocab", "norm_range", "stage_range"}:
+    if set(schedules) - {"wide", "sliced", "staged", "addnorm", "vocab", "norm_range", "stage_range", "gemv"}:
         raise ValueError("unknown tuning group")
     for op, name in sorted(schedules.get("wide", {}).items()):
         if op not in ("gate", "down"):
@@ -128,6 +162,18 @@ def emit_tuning(header, schedules, available, sources, split):
             emit(f"constexpr int ix5_widedown_width = {width};")
         emit(f"constexpr auto ix5_wide{op} = launch_{name};")
         emit(f"#define INFINILM_IX_WIDE_{op.upper()} 1")
+
+    gemv = schedules.get("gemv")
+    if gemv:
+        direct, suffix = gemv["direct"], gemv["suffix"]
+        family = suffix.split("_")[1]
+        if family not in ("ordered", "together"):
+            raise ValueError(f"invalid direct projection {suffix}")
+        bind(direct, "direct")
+        bind(suffix, family)
+        emit(f"constexpr auto ix5_one_gate = launch_{direct};")
+        emit(f"constexpr auto ix5_one_mix = launch_{suffix};")
+        emit("#define INFINILM_IX_DIRECT_GEMV 1")
 
     # Exact shape entries take priority over the verified intervals below.
     # Unsupported shapes fall back before scratch allocation or launch.

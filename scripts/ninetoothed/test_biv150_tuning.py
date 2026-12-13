@@ -86,6 +86,32 @@ class Tuning(unittest.TestCase):
             with self.assertRaises(ValueError):
                 select_intervals("norm_range", rows)
 
+    def test_direct_mixed_experts(self):
+        names = ["ix5_direct_10512_1", "ix5_ordered_4_1"]
+        rows = [dict(rows=n, checked=True, worst=.001) for n in (1, 3, 16, 32)]
+        for name, kind, base in zip(names, ("direct", "suffix"), ("ix_g4k256w1f", "ix5_sharedv_32_2")):
+            d = self.root / name
+            d.mkdir()
+            (d / "probe.so").write_text(kind)
+            self.available[name] = (d, sha(d / "probe.so"))
+            rows.append(dict(kind=kind, baseline=base, fastest=name, ratio=1.25,
+                             rotating={name: 8, base: 10}, reused={name: 4, base: 5}))
+        rows.append(dict(direct=names, max_abs=.001, baseline="base", complete=True, probes=self.digest))
+        ok = self.log(*rows)
+        picks = read_profiles([ok], self.available, "base")
+        self.assertIn("INFINILM_IX_DIRECT_GEMV", self.emit(picks))
+        with self.assertRaises(ValueError):
+            read_profiles([ok], self.available, "other")
+        rows[-2]["reused"][names[1]] = 7
+        with self.assertRaises(ValueError):
+            read_profiles([self.log(*rows)], self.available, "base")
+        rows[-2]["reused"][names[1]] = 4
+        with self.assertRaises(ValueError):
+            read_profiles([self.log(*rows[1:])], self.available, "base")
+        rows[-1]["max_abs"] = float("nan")
+        with self.assertRaises(ValueError):
+            read_profiles([self.log(*rows)], self.available, "base")
+
     def test_default(self):
         header = self.emit(read_profiles([], {}))
         self.assertNotIn("launch_", header)

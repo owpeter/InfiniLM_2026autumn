@@ -57,6 +57,16 @@ static int project(void *stream, Count n, const void *x, const void *gate,
     auto gated = view(base, pairs, 128);
     auto projected = view(base + pairs * 128, pairs, 2048);
     int rc;
+#if defined(INFINILM_IX_DIRECT_GEMV) && defined(INFINILM_IX_SMALL_LINKED)
+    if (n == 1 && shared_weight) {
+        // The mixed output consumes ten routed projections and the local
+        // shared branch directly. Keep each branch's BF16 rounding boundary.
+        rc = ix5_one_gate(stream, hidden, w13, route, gated);
+        if (rc) return rc;
+        return ix5_one_mix(stream, gated, w2, route, view(scores, 1, 10), view(shared, 1, 64),
+                           view(shared_weight, 2048, 64), view(logit, 1, 1), view(out, 1, 2048));
+    }
+#endif
     if (grouped) {
         auto *activation = base + pairs * (128 + 2048);
         auto *metadata = reinterpret_cast<std::int32_t *>(activation + pairs * 64);

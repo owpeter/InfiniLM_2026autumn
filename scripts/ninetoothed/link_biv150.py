@@ -180,7 +180,9 @@ def main():
             print("#define INFINILM_IX_HEADS_LINKED 1", file=header)
         if args.profiles is not None:
             from biv150_tuning import emit_tuning, read_profiles
-            tuned = read_profiles(args.profiles, available)
+            tuned = read_profiles(args.profiles, available, digest(args.base / "libinfinilm_nt_experts.so"))
+            if tuned.get("gemv") and (not small or small.get("shared_1") != "ix5_sharedv_32_2"):
+                raise ValueError("mismatched shared branch for single-row expert profile")
             emit_tuning(header, tuned, available, sources, split)
     root = Path(__file__).resolve().parents[2]
     sources.append(Path(__file__).with_name("biv150_bridge.cpp").resolve())
