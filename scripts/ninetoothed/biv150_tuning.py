@@ -279,9 +279,12 @@ def emit_tuning(header, schedules, available, sources, split):
     if gemv:
         direct, suffix = gemv["direct"], gemv["suffix"]
         family = suffix.split("_")[1]
-        if family not in ("ordered", "together"):
+        if family in ("ordered", "together"):
+            bind(direct, "direct")
+        elif family in ("singlemix", "branchless", "branchloop"):
+            bind(direct, "singlegate")
+        else:
             raise ValueError(f"invalid direct projection {suffix}")
-        bind(direct, "direct")
         bind(suffix, family)
         emit(f"constexpr auto ix5_one_gate = launch_{direct};")
         emit(f"constexpr auto ix5_one_mix = launch_{suffix};")

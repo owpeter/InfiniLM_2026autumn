@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from biv150_tuning import emit_tuning, read_profiles, sha
+from biv150_single import SHAPES, projections, routed
 from biv150_intervals import interval_lengths, select_intervals
 from biv150_prompts import projection_samples, verified_prompts
 
@@ -355,6 +356,52 @@ class Tuning(unittest.TestCase):
         records[-2]["measured"]["native"]["host"] = .5
         with self.assertRaises(ValueError):
             verified_prompts(records, "prompt_delta")
+
+
+    def test_projected_rows_need_equal_bits_and_all_measurements(self):
+        old, winners, rows = {}, {}, []
+        for d, k in SHAPES:
+            tag = f"dense_1_{d}_{k}"
+            key = f"ix5_row{d}_11024_1"
+            old[tag], winners[tag] = "native", key
+            rows.append(dict(case=tag, verified=8, deployed="native",
+                             different={key: 0, "native": 0}, eligible=[key]))
+            for i, age in enumerate(("resident", "rotating", "rotating", "resident")):
+                values = {n: dict(device=t, host=t, samples=[[t, t]] * 9)
+                          for n, t in (("native", 12.), (key, 8.))}
+                rows.append(dict(case=tag, repetition=i, weights=age,
+                                 count=min(32, max(2, 33554432 // (k * d))), times=values))
+            rows.append(dict(case=tag, best=key, gains={key: 1.5}))
+        rows.append(dict(selected=winners))
+        self.assertEqual(projections(rows, old), winners)
+        rows[1]["times"]["native"]["device"] = 24.
+        with self.assertRaises(ValueError):
+            projections(rows, old)
+        rows[1]["times"]["native"]["device"] = 12.
+        rows[0]["different"][rows[0]["eligible"][0]] = 1
+        with self.assertRaises(ValueError):
+            projections(rows, old)
+
+    def test_verified_experts_need_rotating_and_reused_speed(self):
+        old = dict(direct="ix5_direct_10512_1", suffix="ix5_ordered_4_1")
+        new = dict(direct="ix5_singlegate_10256_1", suffix="ix5_singlemix_4_1")
+        base, fast = ("|".join(t.values()) for t in (old, new))
+        rows = [dict(base=list(old.values()))]
+        rows += [dict(rows=1, checked=True, errors={k: .001 for k in (base + "|" + fast).split("|")})
+                 for _ in range(8)]
+        for stage in ("mixes", "final"):
+            rows.append(dict(stage=stage, rotating={base: 4., fast: 3.}, reused={base: 3., fast: 3.}))
+        rows.append(dict(max_abs=.001, rejected=[], winner=fast, activated=list(new.values()), ratio=4./3.))
+        self.assertEqual(routed(rows, old), new)
+        rows[-2]["reused"][fast] = 4.
+        with self.assertRaises(ValueError):
+            routed(rows, old)
+        rows[-2]["reused"][fast] = 3.
+        rows[1]["errors"][new["suffix"]] = float("nan")
+        with self.assertRaises(ValueError):
+            routed(rows, old)
+        with self.assertRaises(ValueError):
+            routed(rows[:1] + rows[2:], old)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ def digest(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
-def bind_small(header, schedule, available, sources):
+def bind_small(header, schedule, available, sources, static=None):
     # Generate a shape-exact switch. Integer shape checks and the manifest
     # lookup also prevent injecting arbitrary expressions into the C++ file.
     for name in ("ix5_pack_0_2", "ix5_unpack_0_2"):
@@ -43,6 +43,8 @@ def bind_small(header, schedule, available, sources):
             allowed = {"mv" + str(k)}
             if n == 16:
                 allowed.add("mm" + str(k))
+            elif static and static.get(tag) == name and (d, k) != (2048, 64):
+                allowed.add("row" + str(d))
             dense.append((n, d, k, name))
         elif kind == "shared" and len(dims) == 1:
             allowed = {"sharedv"} if n == 1 else {"sharedv", "sharedm"}
@@ -87,6 +89,9 @@ def main():
     p.add_argument("--heads", type=Path, help="Successful measure_heads.py log with selected launches")
     p.add_argument("--small", type=Path, help="Explicitly selected small GEMM winners")
     p.add_argument("--tails", help="explicitly selected packed final-row gather kernel")
+    p.add_argument("--single-reference", type=Path, help="Deployed bridge and InfiniOps directory")
+    p.add_argument("--row-profile", type=Path, help="One-token BF16-equivalent matrix-vector probe")
+    p.add_argument("--expert-profile", type=Path, help="Verified one-token gate and down projection pair")
     p.add_argument("--profiles", nargs="*", type=Path,
                    help="Verified split, scan, RMSNorm and wider expert logs. No paths links a fallback table.")
     p.add_argument("--jobs", type=int, default=4)
@@ -134,6 +139,17 @@ def main():
             raise ValueError("incomplete head probe")
         heads = result["schedule"]
     tuned = None
+    static = {}
+    if args.profiles is not None:
+        from biv150_tuning import emit_tuning, read_profiles
+        tuned = read_profiles(args.profiles, available, digest(args.base / "libinfinilm_nt_experts.so"))
+    if args.row_profile or args.expert_profile:
+        from biv150_single import override
+        if not args.single_reference or not small or not tuned:
+            raise ValueError("missing reference or dispatch table for static tiles")
+        before = small.copy()
+        override(args.single_reference, args.row_profile, args.expert_profile, available, small, tuned)
+        static = {k: v for k, v in small.items() if before.get(k) != v}
     sources = []
     with (out / "ix5_bindings.h").open("x") as header:
         for kind, settings in variants.items():
@@ -145,7 +161,7 @@ def main():
             print(f'constexpr auto ix5_{kind} = launch_{name};', file=header)
         print("constexpr int ix5_down_width =", int(variants["down"].split("_")[0]), ";", file=header)
         if small is not None:
-            bind_small(header, small, available, sources)
+            bind_small(header, small, available, sources, static)
         if split:
             for kind, name in sorted(split.items()):
                 d, sha = available[name]
@@ -191,8 +207,6 @@ def main():
             print("constexpr int ix5_logits_width =", width, ";", file=header)
             print("#define INFINILM_IX_HEADS_LINKED 1", file=header)
         if args.profiles is not None:
-            from biv150_tuning import emit_tuning, read_profiles
-            tuned = read_profiles(args.profiles, available, digest(args.base / "libinfinilm_nt_experts.so"))
             if tuned.get("picks") and variants["vector"] != "0_1":
                 raise ValueError("wrong router baseline for first-index profiles")
             if tuned.get("gemv") and (not small or small.get("shared_1") != "ix5_sharedv_32_2"):
