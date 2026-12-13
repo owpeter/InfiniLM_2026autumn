@@ -94,6 +94,7 @@ def main():
     p.add_argument("--expert-profile", type=Path, help="Verified one-token gate and down projection pair")
     p.add_argument("--profiles", nargs="*", type=Path,
                    help="Verified split, scan, RMSNorm and wider expert logs. No paths links a fallback table.")
+    p.add_argument("--input-packet", action="store_true", help="link packed signed input expansion")
     p.add_argument("--packed32", action="store_true", help="extend the private TP8 bridge to 17..32 requests")
     p.add_argument("--jobs", type=int, default=4)
     args = p.parse_args()
@@ -209,6 +210,15 @@ def main():
                 raise ValueError("incompatible vocabulary partials")
             print("constexpr int ix5_logits_width =", width, ";", file=header)
             print("#define INFINILM_IX_HEADS_LINKED 1", file=header)
+        if args.input_packet:
+            name = "ix5_expandids_256_1"
+            d, sha = available[name]
+            if digest(d / "probe.so") != sha:
+                raise ValueError("changed input expansion library")
+            sources.extend(sorted(f for f in d.glob("*.cpp") if not f.name.endswith(".tmp.cpp")))
+            print(f'#include "{d / (name + ".h")}"', file=header)
+            print(f"constexpr auto ix5_expandids = launch_{name};", file=header)
+            print("#define INFINILM_IX_INPUT_LINKED 1", file=header)
         if args.profiles is not None:
             if tuned.get("picks") and variants["vector"] != "0_1":
                 raise ValueError("wrong router baseline for first-index profiles")
@@ -237,6 +247,8 @@ def main():
     manifest = {"tiles": variants, "small": small, "heads": heads, "split": split,
                 "codec": codec, "tails": args.tails, "tuned": tuned, "sources": {s.name: digest(s) for s in sources},
                 "experts": digest(args.base / "libinfinilm_nt_experts.so"), "library": digest(lib)}
+    if args.input_packet:
+        manifest["input_packet"] = "ix5_expandids_256_1"
     if args.packed32:
         manifest["packed32"] = True
     (out / "link.json").write_text(json.dumps(manifest, indent=2) + "\n")

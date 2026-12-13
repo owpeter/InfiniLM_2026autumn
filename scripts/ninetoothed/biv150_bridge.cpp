@@ -39,6 +39,13 @@ inline auto view(const void *data, Dims... dims) {
 }
 } // namespace
 
+#ifdef INFINILM_IX_INPUT_LINKED
+extern "C" int ix_expand_input(void *stream, Count count, const void *packed, void *out) {
+    if (!count || count > 3 * 16384 || !packed || !out || packed == out) return -1;
+    return ix5_expandids(stream, view(packed, count), view(out, count));
+}
+#endif
+
 extern "C" int ix_route(void *stream, Count n, const void *packed,
                        void *ids, void *activated, void *logit, void *scores, int mode) {
     if (!n || n > 16384 || !packed || !ids || !activated || !logit || !scores) return -1;

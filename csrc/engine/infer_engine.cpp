@@ -1,4 +1,5 @@
 #include "infer_engine.hpp"
+#include "nt_ix_packet_transfer.hpp"
 #include "../cache/kv_cache.hpp"
 #include "../config/config_factory.hpp"
 #include "../weights/weights.hpp"
@@ -378,11 +379,22 @@ InferEngine::Input::to_model_input(
     if (device.type() != infinilm::runtime::Device::Type::kCpu && runtime.device() != device) {
         throw std::invalid_argument("input transfer Runtime and target device differ");
     }
+#ifdef INFINILM_NT_IX_INPUT_PACKET
+    const auto packet = !snapshot_static_sequence_lengths && !preserve_target_hidden_device
+                         && device == runtime.device() && !forward_context.nsa_owner
+                     ? ix_input::transfer(runtime, *this) : std::nullopt;
+#endif
     auto to_device = [&](const std::optional<infinilm::runtime::Tensor> &t)
         -> std::optional<infinilm::runtime::Tensor> {
         if (!t.has_value() || t.value()->device() == device) {
             return t;
         }
+#ifdef INFINILM_NT_IX_INPUT_PACKET
+        if (packet) {
+            for (size_t i = 0; i < packet->source.size(); ++i)
+                if (packet->source[i] == &t) return packet->tensors[i];
+        }
+#endif
         if (t.value()->device().type() == infinilm::runtime::Device::Type::kCpu
             && device.type() != infinilm::runtime::Device::Type::kCpu) {
             auto result = infinilm::runtime::Tensor::empty(runtime, t.value()->shape(), t.value()->dtype());
