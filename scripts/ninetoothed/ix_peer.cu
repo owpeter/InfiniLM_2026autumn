@@ -287,6 +287,62 @@ int transport(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint16_
 #include "ix_prompt_pairs.h"
 static_assert(panel_pitch == prompt_pairs::maximum && ranks == prompt_pairs::ranks);
 
+#ifdef IX_PEER_FULL_HEIGHT
+#include "ix_full_pairs.h"
+// Broadcast to all seven peers in one exchange before the local sum8.
+// All columns are reconstructed for every input and every rank. A dense
+// column sends every word. XOR partners use the same block and stripe order.
+template<int Stripes>
+__global__ void full_exchange(Mailboxes boxes, int rank, const std::uint16_t *src, unsigned epoch) {
+    constexpr int h = IX_PEER_FULL_HEIGHT;
+    using Tile = FullColumns<h>;
+    static_assert(Tile::words <= 2 * panel_pitch && Tile::pitch % (Stripes * lanes) == 0);
+    const int other = rank ^ (static_cast<int>(blockIdx.x) / Stripes);
+    const int first = (static_cast<int>(blockIdx.x) % Stripes) * lanes + static_cast<int>(threadIdx.x);
+    auto &local = boxes.buffer[rank][epoch & 1u];
+    auto &peer = boxes.buffer[other][epoch & 1u];
+    for (int item = first; item < Tile::pitch; item += Stripes * lanes) {
+        unsigned int values[h];
+#pragma unroll
+        for (int i = 0; i < h; ++i) {
+            const int at = Tile::offset(item, i);
+            values[i] = static_cast<unsigned int>(src[at]) | (static_cast<unsigned int>(src[at + 1]) << 16);
+        }
+        if (other != rank) {
+#ifdef IX_PEER_FULL_RAW
+            pair_bits::send(&peer.words[rank][item], Tile::pitch, values);
+            pair_bits::receive(&local.words[other][item], Tile::pitch, values);
+#else
+            unsigned same = 1;
+#pragma unroll
+            for (int i = 1; i < h; ++i) same &= values[i] == values[0];
+#ifdef IX_PEER_VOTE
+            same = repeated_tile(same != 0);
+#endif
+            pair_bits::send_first(&peer.words[rank][item], Tile::pitch, values, same != 0);
+            pair_bits::receive_first(&local.words[other][item], Tile::pitch, values);
+#endif
+        }
+#pragma unroll
+        for (int i = 0; i < h; ++i) {
+            const int at = Tile::offset(item, i);
+            local.data[other][at] = static_cast<std::uint16_t>(values[i]);
+            local.data[other][at + 1] = static_cast<std::uint16_t>(values[i] >> 16);
+        }
+    }
+}
+
+int full_transfer(Mailboxes boxes, int rank, cudaStream_t s, const std::uint16_t *x, unsigned epoch, int stripes) {
+    switch (stripes) {
+        case 1: full_exchange<1><<<ranks, lanes, 0, s>>>(boxes, rank, x, epoch); break;
+        case 2: full_exchange<2><<<ranks * 2, lanes, 0, s>>>(boxes, rank, x, epoch); break;
+        case 4: full_exchange<4><<<ranks * 4, lanes, 0, s>>>(boxes, rank, x, epoch); break;
+        default: full_exchange<8><<<ranks * 8, lanes, 0, s>>>(boxes, rank, x, epoch); break;
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+#endif
+
 // Split once between ranks in flat order. Each thread posts its whole
 // burst before consuming the corresponding peer words. Scatter and gather
 // use disjoint slots. An escaped pair has a matching secondary slot.
@@ -698,7 +754,12 @@ extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t co
 #endif
 #if defined(IX_PEER_COLUMNS)
     if (count == capacity) {
-#ifdef IX_PEER_SCATTER
+#if defined(IX_PEER_FULL_HEIGHT)
+        int rc = full_transfer(g->boxes, rank, s, x, epoch, stripes);
+        if (rc) return rc;
+        std::uint64_t shape[]{ranks, count}, output[]{count};
+        return kernels[variant](stream, {base, shape, strides}, {dst, output, flat});
+#elif defined(IX_PEER_SCATTER)
         constexpr int chunk = capacity / ranks;
         auto *middle = g->boxes.buffer[rank][epoch & 1u].reduced;
 #ifdef IX_PEER_PAIR_COLUMNS
