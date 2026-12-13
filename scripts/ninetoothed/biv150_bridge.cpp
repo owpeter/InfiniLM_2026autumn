@@ -361,29 +361,78 @@ extern "C" Count ix_block_size(Count batch, Count tokens) {
     return block_fn(batch, tokens).prep ? 144 * tokens : 0;
 }
 
-extern "C" int ix_block(void *stream, Count batch, Count tokens, Count slots,
+extern "C" Count ix_ragged_size(Count batch, Count tokens) {
+    if (!ragged_fn(batch, tokens).prep) return 0;
+    return 144 * 16 * ((tokens + 15) / 16 + batch - 1);
+}
+
+namespace {
+int run_chunk(bool ragged, void *stream, Count batch, Count tokens, Count slots,
                          const void *q, const void *k, const void *v, const void *g, const void *beta,
                          void *state, const void *offsets, const void *start, const void *end,
                          void *scratch, void *out, void *final) {
-    auto fn = block_fn(batch, tokens);
-    if (!fn.prep) return 1;
-    if (!batch || tokens % (16 * batch) || !slots || !q || !k || !v || !g || !beta ||
+    const auto full = block_fn(batch, tokens);
+    const auto mixed = ragged_fn(batch, tokens);
+    if (!(ragged ? mixed.scan : full.scan)) return 1;
+    if (!batch || (!ragged && tokens % (16 * batch)) || !slots || !q || !k || !v || !g || !beta ||
         !state || !offsets || !start || !end || !scratch || !out || !final || state == final ||
         scratch == out || scratch == state || out == state || out == final || scratch == final) return -1;
+    const Count chunks = ragged ? (tokens + 15) / 16 + batch - 1 : tokens / 16;
     auto *buf = static_cast<float *>(scratch);
-    auto scales = view(buf, tokens / 16, 4, 4, 16);
-    auto lower = view(buf + tokens * 16, tokens / 16, 4, 16, 16);
-    auto scores = view(buf + tokens * 80, tokens / 16, 4, 16, 16);
+    auto scales = view(buf, chunks, 4, 4, 16);
+    auto lower = view(buf + chunks * 256, chunks, 4, 16, 16);
+    auto scores = view(buf + chunks * 1280, chunks, 4, 16, 16);
     auto raw_q = view(q, 1, tokens, 2, 128);
     auto raw_k = view(k, 1, tokens, 2, 128);
     auto raw_v = view(v, 1, tokens, 4, 128);
     raw_q.stride[0] = raw_k.stride[0] = raw_v.stride[0] = tokens * 1024;
     raw_q.stride[1] = raw_k.stride[1] = raw_v.stride[1] = 1024;
-    if (fn.prep(stream, raw_q, raw_k, view(g, 1, tokens, 4), view(beta, 1, tokens, 4),
-                scales, lower, scores)) return -2;
-    return fn.scan(stream, raw_q, raw_k, raw_v, scales, lower, scores, view(state, slots, 4, 128, 128),
-                   view(offsets, batch + 1), view(start, batch), view(end, batch),
-                   view(out, 1, tokens, 4, 128), view(final, batch, 4, 128, 128)) ? -3 : 0;
+    auto gv = view(g, 1, tokens, 4);
+    auto bv = view(beta, 1, tokens, 4);
+    auto cu = view(offsets, batch + 1);
+    const int rc = ragged ? mixed.prep(stream, raw_q, raw_k, gv, bv, cu, scales, lower, scores)
+                          : full.prep(stream, raw_q, raw_k, gv, bv, scales, lower, scores);
+    if (rc) return -2;
+    auto scan = ragged ? mixed.scan : full.scan;
+    return scan(stream, raw_q, raw_k, raw_v, scales, lower, scores, view(state, slots, 4, 128, 128),
+                cu, view(start, batch), view(end, batch), view(out, 1, tokens, 4, 128),
+                view(final, batch, 4, 128, 128)) ? -3 : 0;
+}
+} // namespace
+
+extern "C" int ix_block(void *stream, Count batch, Count tokens, Count slots,
+                         const void *q, const void *k, const void *v, const void *g, const void *beta,
+                         void *state, const void *offsets, const void *start, const void *end,
+                         void *scratch, void *out, void *final) {
+    return run_chunk(false, stream, batch, tokens, slots, q, k, v, g, beta, state, offsets, start, end, scratch, out, final);
+}
+
+extern "C" int ix_ragged(void *stream, Count batch, Count tokens, Count slots,
+                         const void *q, const void *k, const void *v, const void *g, const void *beta,
+                         void *state, const void *offsets, const void *start, const void *end,
+                         void *scratch, void *out, void *final) {
+    return run_chunk(true, stream, batch, tokens, slots, q, k, v, g, beta, state, offsets, start, end, scratch, out, final);
+}
+
+extern "C" int ix_has_prompt_delta(Count batch, Count tokens) {
+    return projection_fn(batch, tokens).conv ? 1 : 0;
+}
+
+extern "C" int ix_prompt_delta(void *stream, Count batch, Count tokens, Count slots,
+                                 const void *packed, const void *weight, void *state, const void *offsets,
+                                 const void *start, const void *end, const void *logs, const void *bias,
+                                 void *out, void *g, void *beta, void *z) {
+    const auto op = projection_fn(batch, tokens);
+    if (!op.conv || !op.finish) return 1;
+    if (!slots || !packed || !weight || !state || !offsets || !start || !end || !logs || !bias
+        || !out || !g || !beta || !z || state == out || state == packed || packed == out || g == beta) return -1;
+    auto data = view(packed, tokens, 1544);
+    auto history = view(state, slots, 1024, 3);
+    auto cu = view(offsets, batch + 1);
+    auto src = view(start, batch);
+    if (op.conv(stream, data, view(weight, 1024, 1, 4), history, cu, src, view(out, tokens, 1024))) return -2;
+    return op.finish(stream, data, history, cu, src, view(end, batch), view(logs, 4), view(bias, 4),
+                     view(g, tokens, 4), view(beta, tokens, 4), view(z, tokens, 512)) ? -3 : 0;
 }
 
 extern "C" Count ix_staged_size(Count batch, Count tokens) {

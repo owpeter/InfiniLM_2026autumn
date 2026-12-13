@@ -351,9 +351,16 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
     const auto &mamba_metadata = forward_context.mamba_metadata;
     const bool is_decode = mamba_metadata.input_offsets.value()->shape()[0] - 1 == seq_len;
     infinilm::runtime::Tensor qkv, z, a, b;
-    infinilm::runtime::Tensor conv_qkv, decode_g, decode_beta;
+    infinilm::runtime::Tensor conv_qkv, packed_g, packed_beta;
 #ifdef INFINILM_NT_BIV150
-    if (packed_decode_weight_ && is_decode && batch_size == 1 && seq_len && seq_len <= 16
+    const auto requests = mamba_metadata.input_offsets.value()->shape()[0] - 1;
+#ifdef INFINILM_NT_IX_PROMPT_DELTA
+    const bool packed_prompt = !is_decode && packed_decode_weight_ && ix_has_prompt_delta(requests, seq_len)
+        && runtime.graphCaptureState() == infinilm::execution::graph::GraphManager::CaptureState::kInactive;
+#else
+    constexpr bool packed_prompt = false;
+#endif
+    if (packed_decode_weight_ && batch_size == 1 && ((is_decode && seq_len && seq_len <= 16) || packed_prompt)
         && ix::enabled(ix::PackedDelta) && !runtime.isGraphRecording() && hidden_states->is_contiguous()
         && hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16
         && mamba_metadata.init_state_indices && mamba_metadata.final_state_indices) {
@@ -373,19 +380,36 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
         if (state && state->ndim() == 3 && state->size(0) > 0 && state->size(1) == 1024
             && state->size(2) == 3 && valid(state, DataType::kBFloat16, state->size(0) * 3072)
             && valid(weight, DataType::kBFloat16, 4096) && weight->shape() == Shape{1024, 1, 4}
-            && valid(cu, DataType::kInt32, seq_len + 1)
-            && valid(first, DataType::kInt32, seq_len) && valid(last, DataType::kInt32, seq_len)
+            && valid(cu, DataType::kInt32, requests + 1)
+            && valid(first, DataType::kInt32, requests) && valid(last, DataType::kInt32, requests)
             && valid(a_log, DataType::kBFloat16, 4) && valid(bias, DataType::kBFloat16, 4)) {
             auto packed = layers::linear::dense_projection(runtime, hidden_states, packed_decode_weight_, std::nullopt);
             conv_qkv = Tensor::empty(runtime, {1, seq_len, 1024}, DataType::kBFloat16);
             z = Tensor::empty(runtime, {1, seq_len, 512}, DataType::kBFloat16);
-            decode_g = Tensor::empty(runtime, {seq_len, 1, 4}, DataType::kFloat32);
-            decode_beta = Tensor::empty(runtime, {seq_len, 1, 4}, DataType::kFloat32);
-            const int rc = ix_delta(runtime.stream(), seq_len, state->size(0), packed->data(), weight->data(),
-                state->data(), cu->data(), first->data(), last->data(), a_log->data(), bias->data(),
-                conv_qkv->data(), decode_g->data(), decode_beta->data(), z->data());
-            if (rc) throw std::runtime_error("TP8 DeltaNet convolution and gating: " + std::to_string(rc));
-            INFINILM_TRACE_OP(NineToothedPackedDeltaGate, conv_qkv);
+#ifdef INFINILM_NT_IX_PROMPT_DELTA
+            if (packed_prompt) {
+                packed_g = Tensor::empty(runtime, {1, seq_len, 4}, DataType::kFloat32);
+                packed_beta = Tensor::empty(runtime, {1, seq_len, 4}, DataType::kFloat32);
+                const int rc = ix_prompt_delta(runtime.stream(), requests, seq_len, state->size(0),
+                    packed->data(), weight->data(), state->data(), cu->data(), first->data(), last->data(),
+                    a_log->data(), bias->data(), conv_qkv->data(), packed_g->data(), packed_beta->data(), z->data());
+                if (rc) throw std::runtime_error("TP8 packed prompt convolution: " + std::to_string(rc));
+                static std::once_flag reported;
+                std::call_once(reported, [=] {
+                    std::fprintf(stderr, "[ix-projection] active %zu rows, %zu tokens\n", size_t(requests), seq_len);
+                });
+                INFINILM_TRACE_OP(NineToothedPackedPromptGate, conv_qkv);
+            } else
+#endif
+            {
+                packed_g = Tensor::empty(runtime, {seq_len, 1, 4}, DataType::kFloat32);
+                packed_beta = Tensor::empty(runtime, {seq_len, 1, 4}, DataType::kFloat32);
+                const int rc = ix_delta(runtime.stream(), seq_len, state->size(0), packed->data(), weight->data(),
+                    state->data(), cu->data(), first->data(), last->data(), a_log->data(), bias->data(),
+                    conv_qkv->data(), packed_g->data(), packed_beta->data(), z->data());
+                if (rc) throw std::runtime_error("TP8 DeltaNet convolution and gating: " + std::to_string(rc));
+                INFINILM_TRACE_OP(NineToothedPackedDeltaGate, conv_qkv);
+            }
         }
     }
 #endif
@@ -429,8 +453,8 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             {seq_len, 1, local_num_value_heads_, value_head_dim_},
             {v->stride(1), v->stride(0), static_cast<infinilm::runtime::Stride>(value_head_dim_), 1});
 
-        auto g = decode_g;
-        auto beta = decode_beta;
+        auto g = packed_g;
+        auto beta = packed_beta;
         if (!g) {
             auto a_heads = a->as_strided(
                 {seq_len, 1, local_num_value_heads_},
@@ -470,9 +494,9 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             }
         }
 #if defined(INFINILM_NT_IX_STEP) && defined(INFINILM_NT_IX_HEADS)
-        // decode_g is produced exclusively by the contiguous TP8 packed
+        // packed_g is produced exclusively by the contiguous TP8 packed
         // convolution above, with INT32 state descriptors on this device.
-        if (decode_g && runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
+        if (packed_g && runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
             && !runtime.isGraphRecording() && local_num_key_heads_ == 2 && local_num_value_heads_ == 4
             && key_head_dim_ == 128 && value_head_dim_ == 128 && ix_step_mode(seq_len)) {
             using namespace infinilm::runtime;
@@ -531,31 +555,35 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             {1, seq_len, local_num_value_heads_, value_head_dim_},
             {v->stride(0), v->stride(1), static_cast<infinilm::runtime::Stride>(value_head_dim_), 1});
 
-        auto a_heads = a->as_strided(
-            {1, seq_len, local_num_value_heads_},
-            {a->stride(0), a->stride(1), 1});
-        auto b_heads = b->as_strided(
-            {1, seq_len, local_num_value_heads_},
-            {b->stride(0), b->stride(1), 1});
-        const auto &gating_A_log = A_log_.tensor();
-        const auto &gating_dt_bias = dt_bias_.tensor();
-        if (!a_heads || a_heads->device() != runtime.device()) {
-            throw std::invalid_argument("gating input device mismatch");
-        }
-        auto g = infinilm::runtime::Tensor::empty(runtime, a_heads->shape(), infinilm::runtime::DataType::kFloat32);
-        auto beta = infinilm::runtime::Tensor::empty(runtime, a_heads->shape(), infinilm::runtime::DataType::kFloat32);
-        const std::array<infinilm::runtime::Tensor, 6> gating_tensors{
-            gating_A_log, a_heads, b_heads, gating_dt_bias, g, beta};
-        for (const auto &gating_tensor : gating_tensors) {
-            if (!gating_tensor || gating_tensor->device() != runtime.device()) {
-                throw std::invalid_argument("gating Runtime/tensor device mismatch");
+        auto g = packed_g;
+        auto beta = packed_beta;
+        if (!g) {
+            auto a_heads = a->as_strided(
+                {1, seq_len, local_num_value_heads_},
+                {a->stride(0), a->stride(1), 1});
+            auto b_heads = b->as_strided(
+                {1, seq_len, local_num_value_heads_},
+                {b->stride(0), b->stride(1), 1});
+            const auto &gating_A_log = A_log_.tensor();
+            const auto &gating_dt_bias = dt_bias_.tensor();
+            if (!a_heads || a_heads->device() != runtime.device()) {
+                throw std::invalid_argument("gating input device mismatch");
             }
+            g = infinilm::runtime::Tensor::empty(runtime, a_heads->shape(), infinilm::runtime::DataType::kFloat32);
+            beta = infinilm::runtime::Tensor::empty(runtime, a_heads->shape(), infinilm::runtime::DataType::kFloat32);
+            const std::array<infinilm::runtime::Tensor, 6> gating_tensors{
+                gating_A_log, a_heads, b_heads, gating_dt_bias, g, beta};
+            for (const auto &gating_tensor : gating_tensors) {
+                if (!gating_tensor || gating_tensor->device() != runtime.device()) {
+                    throw std::invalid_argument("gating Runtime/tensor device mismatch");
+                }
+            }
+            infinilm::execution::submit<infini::ops::FusedGatedDeltaNetGating>(
+                runtime, infinilm::execution::RecordingPolicy::HostOnly,
+                infini::ops::FusedGatedDeltaNetGating::DefaultConfig(runtime.device().type()),
+                gating_A_log, a_heads, b_heads, gating_dt_bias, 1.0f, 20.0f, g, beta);
+            INFINILM_TRACE_OP(FusedGatedDeltaNetGating, g);
         }
-        infinilm::execution::submit<infini::ops::FusedGatedDeltaNetGating>(
-            runtime, infinilm::execution::RecordingPolicy::HostOnly,
-            infini::ops::FusedGatedDeltaNetGating::DefaultConfig(runtime.device().type()),
-            gating_A_log, a_heads, b_heads, gating_dt_bias, 1.0f, 20.0f, g, beta);
-        INFINILM_TRACE_OP(FusedGatedDeltaNetGating, g);
 
         const auto &chunk_offsets = mamba_metadata.input_offsets.value();
         const auto &chunk_initial = mamba_metadata.init_state_indices.value();
@@ -584,6 +612,15 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             const auto n = chunk_offsets->numel() - 1;
             auto launch = ix_staged;
             auto scratch = ix_staged_size(n, seq_len);
+#ifdef INFINILM_NT_IX_PROMPT_DELTA
+            if (auto count = ix_ragged_size(n, seq_len)) {
+                const auto longest = forward_context.attn_metadata.max_query_length;
+                if (n == 1 || (longest > 0 && longest <= 515)) {
+                    launch = ix_ragged;
+                    scratch = count;
+                }
+            }
+#endif
 #ifdef INFINILM_NT_IX_BLOCK
             // Both metadata objects borrow the same packed offsets. Only
             // use complete blocks when every request has the maximum length.
@@ -621,6 +658,14 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
                           tmp->data(), delta_out->data(), last->data())) {
                 throw std::runtime_error("NineToothed staged DeltaNet failed");
             }
+#ifdef INFINILM_NT_IX_PROMPT_DELTA
+            if (launch == ix_ragged) {
+                static std::once_flag reported;
+                std::call_once(reported, [=] {
+                    std::fprintf(stderr, "[ix-ragged] active %zu requests, %zu tokens\n", size_t(n), seq_len);
+                });
+            }
+#endif
 #ifdef INFINILM_NT_IX_BLOCK
             if (launch == ix_block) {
                 static std::once_flag reported;

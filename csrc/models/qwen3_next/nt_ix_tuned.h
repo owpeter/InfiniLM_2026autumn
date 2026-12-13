@@ -30,6 +30,19 @@ int ix_block(void *stream, std::uint64_t batch, std::uint64_t tokens, std::uint6
              void *state, const void *offsets, const void *start, const void *end,
              void *scratch, void *out, void *final);
 
+// The offset-aware path allows a final partial tile in each request.
+std::uint64_t ix_ragged_size(std::uint64_t batch, std::uint64_t tokens);
+int ix_ragged(void *stream, std::uint64_t batch, std::uint64_t tokens, std::uint64_t slots,
+             const void *q, const void *k, const void *v, const void *g, const void *beta,
+             void *state, const void *offsets, const void *start, const void *end,
+             void *scratch, void *out, void *final);
+
+int ix_has_prompt_delta(std::uint64_t batch, std::uint64_t tokens);
+int ix_prompt_delta(void *stream, std::uint64_t batch, std::uint64_t tokens, std::uint64_t slots,
+                    const void *packed, const void *weight, void *state, const void *offsets,
+                    const void *start, const void *end, const void *logs, const void *bias,
+                    void *out, void *g, void *beta, void *z);
+
 std::uint64_t ix_staged_size(std::uint64_t batch, std::uint64_t tokens);
 int ix_staged(void *stream, std::uint64_t batch, std::uint64_t tokens, std::uint64_t slots,
               const void *q, const void *k, const void *v, const void *g, const void *beta,

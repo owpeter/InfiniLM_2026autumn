@@ -7,6 +7,7 @@ import unittest
 
 from biv150_tuning import emit_tuning, read_profiles, sha
 from biv150_intervals import interval_lengths, select_intervals
+from biv150_prompts import projection_samples, verified_prompts
 
 
 class Tuning(unittest.TestCase):
@@ -19,7 +20,8 @@ class Tuning(unittest.TestCase):
         self.digest = sha(manifest)
         self.available = {}
         names = ["addnorm_1_1", "k512_2032032_2", "ksum_2032000_1", "ksum_4032000_1",
-                 "dprep_1_1", "dscan_4_2", "widegate_64_1", "widedown_12808_2"]
+                 "dprep_1_1", "dscan_4_2", "widegate_64_1", "widedown_12808_2",
+                 "drange_16_2", "drun_32_2", "pconv_4128_1", "pfinish_256_4"]
         for name in names:
             key = "ix5_" + name
             d = self.root / key
@@ -118,7 +120,7 @@ class Tuning(unittest.TestCase):
         self.assertIn("return nullptr", header)
 
     def test_valid(self):
-        add, mm, join, _, prep, scan, gate, down = self.available
+        add, mm, join, _, prep, scan, gate, down, *_ = self.available
         dense = "dense_16_2048_512"
         mix = {"random": 1.2, "concentrated": 1.0}
         files = [
@@ -296,7 +298,7 @@ class Tuning(unittest.TestCase):
             load()
 
     def test_bad_layout(self):
-        add, mm, join, other, prep, scan, gate, down = self.available
+        add, mm, join, other, prep, scan, gate, down, *_ = self.available
         for invalid in ({"sliced": {"dense_16_2048_512": [mm, other]}},
                         {"sliced": {"dense_1_2048_512": [mm, join]}},
                         {"sliced": {"dense_16_1536_2048": [mm, join]}},
@@ -308,6 +310,51 @@ class Tuning(unittest.TestCase):
         (self.available[add][0] / "probe.so").write_text("changed")
         with self.assertRaises(ValueError):
             self.emit({"addnorm": {"1": add}})
+
+
+    def test_bounded_prompt_tables(self):
+        first, second = "ix5_drange_16_2", "ix5_drun_32_2"
+        conv, gate = "ix5_pconv_4128_1", "ix5_pfinish_256_4"
+        text = self.emit({"ragged": {"many_2_4": [first, second]}, "prompt_delta": {"short": [conv, gate]}})
+        self.assertIn("n >= 2 && n <= 4 && t >= 64 * n && t <= 282 * n", text)
+        self.assertIn("n >= 1 && n <= 1 && t >= 32 * n && t <= 127 * n", text)
+        for invalid in ({"ragged": {"many_2_5": [first, second]}},
+                        {"prompt_delta": {"packed": [gate, conv]}},
+                        {"ragged": {"one_64_127": [conv, second]}}):
+            with self.assertRaises(ValueError):
+                self.emit(invalid)
+
+    def test_full_projection_sweep_required(self):
+        def entry(t, repeats):
+            return dict(device=t, host=t + 1, samples=[[t, t + 1]] * repeats)
+
+        def grid(first, n):
+            return {first: entry(1., 5), **{str(i): entry(2., 5) for i in range(n - 1)}}
+        pair = ["ix5_pconv_4128_1", "ix5_pfinish_256_4"]
+        records = [{"packed_delta": self.digest}]
+        shapes = [(1,), (2,), (3,), (4,), (0, 1, 8, 1, 0), (4, 0, 3, 8, 0, 8),
+                  (33,), (2, 3, 13, 5), (1,) * 16, tuple(range(1, 17)), (127,)]
+        records.extend(dict(edges=x, checked=True, both=True) for x in shapes)
+        accepted = {}
+        for tag, lengths in projection_samples():
+            if tag not in accepted:
+                records.append(dict(chosen=tag, conv=grid(pair[0], 18), finish=grid(pair[1], 8), pair=pair))
+            accepted[tag] = pair
+            records.append(dict(case=tag, lengths=lengths, checked=True, pair=pair,
+                                measured=dict(native=entry(2., 7), packed=entry(1., 7))))
+        records.append(dict(complete=True, prompt_delta=accepted))
+        self.assertEqual(verified_prompts(records, "prompt_delta"), accepted)
+        self.assertEqual(read_profiles([self.log(*records)], self.available), {"prompt_delta": accepted})
+        with self.assertRaises(ValueError):
+            verified_prompts(records[:-2] + records[-1:], "prompt_delta")
+        records[-2]["measured"]["packed"] = entry(2., 7)
+        with self.assertRaises(ValueError):
+            verified_prompts(records, "prompt_delta")
+        records[-1]["prompt_delta"] = {k: pair for k in accepted if k != "wide"}
+        self.assertEqual(verified_prompts(records, "prompt_delta"), records[-1]["prompt_delta"])
+        records[-2]["measured"]["native"]["host"] = .5
+        with self.assertRaises(ValueError):
+            verified_prompts(records, "prompt_delta")
 
 
 if __name__ == "__main__":

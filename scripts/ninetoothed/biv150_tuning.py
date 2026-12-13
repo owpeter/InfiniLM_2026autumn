@@ -5,6 +5,7 @@ import math
 import re
 
 from biv150_intervals import intervals, select_intervals
+from biv150_prompts import RAGGED, PROJECTION, verified_prompts
 
 
 def sha(path):
@@ -147,8 +148,14 @@ def read_profiles(paths, available, experts=None):
             group = "step" if "step" in report else "picks"
             choices = dispatch_tiles(records, group, available, experts)
             identity = records[0]["probes"]
+        elif "prompt_delta" in report:
+            group, choices = "prompt_delta", verified_prompts(records, "prompt_delta")
+            identity = records[0]["packed_delta"]
         elif "new" in records[0] and "rejected" in report:
-            group, choices = "blocks", block_tiles(records)
+            if "ragged" in report:
+                group, choices = "ragged", verified_prompts(records, "ragged")
+            else:
+                group, choices = "blocks", block_tiles(records)
             identity = records[0]["new"]
             if sha(available["ix5_dprep_1_1"][0].parent / "manifest.json") != records[0]["old"]:
                 raise ValueError("staged comparison built with different kernels")
@@ -252,7 +259,7 @@ def emit_tuning(header, schedules, available, sources, split):
         return int(fields[2])
 
     if set(schedules) - {"wide", "sliced", "staged", "addnorm", "vocab", "norm_range", "stage_range", "gemv",
-                            "blocks", "step", "picks"}:
+                            "blocks", "step", "picks", "ragged", "prompt_delta"}:
         raise ValueError("unknown tuning group")
     for op, name in sorted(schedules.get("wide", {}).items()):
         if op not in ("gate", "down"):
@@ -318,6 +325,22 @@ def emit_tuning(header, schedules, available, sources, split):
         bind(scan, "dscan")
         stage_ranges.append((*map(int, tag.split("_")), prep, scan))
 
+    def prompt_table(key, bounds, families):
+        table = []
+        for tag, (first, second) in sorted(schedules.get(key, {}).items()):
+            if tag not in bounds:
+                raise ValueError(f"unknown {key} interval {tag}")
+            a, b = bind(first, families[0]), bind(second, families[1])
+            if key == "ragged":
+                if a != 16 or b not in (16, 32, 64):
+                    raise ValueError(f"invalid ragged scan {tag}")
+            elif a // 1000 not in (2, 4, 8, 16) or a % 1000 not in (64, 128, 256) or b not in (64, 128, 256, 512):
+                raise ValueError(f"invalid packed projection {tag}")
+            table.append((*bounds[tag], first, second))
+        return table
+
+    ragged = prompt_table("ragged", RAGGED, ("drange", "drun"))
+    projection = prompt_table("prompt_delta", PROJECTION, ("pconv", "pfinish"))
     blocks = []
     for tag, (factor, scan) in sorted(schedules.get("blocks", {}).items()):
         batch, tokens = map(int, tag.split("_"))
@@ -358,7 +381,8 @@ def emit_tuning(header, schedules, available, sources, split):
 
     emit("#define INFINILM_IX_TUNED_LINKED 1")
     for f, n in (("Norm", 5), ("Parts", 3), ("Combine", 2), ("Prepare", 6), ("Scan", 11),
-                 ("Factor", 7), ("Chunk", 12), ("Step", 7), ("Joint", 10), ("Pick", 5)):
+                 ("Factor", 7), ("Chunk", 12), ("Step", 7), ("Joint", 10), ("Pick", 5),
+                 ("Range", 8), ("Convolve", 6), ("Commit", 10)):
         emit(f"using {f}Fn = NineToothedResult (*)(NineToothedStream" + ", NineToothedTensor" * n + ");")
     emit("struct Sliced { unsigned parts; PartsFn mm; CombineFn sum; };")
     emit("struct Staged { PrepareFn prep; ScanFn scan; };")
@@ -383,6 +407,14 @@ def emit_tuning(header, schedules, available, sources, split):
     for n, t, factor, scan in blocks:
         emit(f"    if (n == {n} && t == {t}) return {{launch_{factor}, launch_{scan}}};")
     emit("    return {};\n}")
+    emit("struct RaggedScan { RangeFn prep; ChunkFn scan; };")
+    emit("struct Projection { ConvolveFn conv; CommitFn finish; };")
+    for name, function, table in (("RaggedScan", "ragged_fn", ragged), ("Projection", "projection_fn", projection)):
+        emit(f"inline {name} {function}(unsigned long long n, unsigned long long t) {{")
+        for lo, hi, a, b, first, second in table:
+            emit(f"    if (n >= {lo} && n <= {hi} && t >= {a} * n && t <= {b} * n)"
+                 f" return {{launch_{first}, launch_{second}}};")
+        emit("    return {};\n}")
     emit("struct DecodeStep { StepFn step; JointFn joint; };")
     emit("inline DecodeStep step_fn(unsigned long long n) {")
     for n, step, joint in steps:
