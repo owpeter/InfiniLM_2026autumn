@@ -31,6 +31,8 @@ flags=()
 case "${IX_PEER_TRANSPORT:-volatile}" in
     volatile) ;;
     volatile-trap) flags=(-DIX_PEER_TRAP);;
+    columns-trap) flags=(-DIX_PEER_TRAP -DIX_PEER_COLUMNS);;
+    columns-scatter-trap) flags=(-DIX_PEER_TRAP -DIX_PEER_SCATTER -DIX_PEER_COLUMNS);;
     scatter-trap) flags=(-DIX_PEER_TRAP -DIX_PEER_SCATTER);;
     scatter-bypass-trap) flags=(-DIX_PEER_COREX -DIX_PEER_TRAP -DIX_PEER_SCATTER);;
     bypass) flags=(-DIX_PEER_COREX);;

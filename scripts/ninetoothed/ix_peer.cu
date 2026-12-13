@@ -21,6 +21,9 @@ constexpr int lanes = 128;
 
 struct alignas(128) Stage {
     std::uint16_t data[ranks][capacity];
+#ifdef IX_PEER_COLUMNS
+    std::uint16_t reduced[capacity / ranks];
+#endif
     volatile std::uint32_t words[ranks][capacity];
 };
 
@@ -132,6 +135,87 @@ int exchange(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint16_t
     return static_cast<int>(cudaGetLastError());
 }
 
+#ifdef IX_PEER_COLUMNS
+// Reversible column runs. Each lane compares raw BF16 bits, including signed
+// zero and NaN payloads, and sends either one repeated value or every value.
+// Decoding always restores all 16 rows before the same FP32 tree is launched.
+__device__ __forceinline__ unsigned int read_tagged(volatile unsigned int *word, unsigned int tag) {
+    unsigned int v = *word;
+    unsigned int spins = 0;
+    while ((v & 0x7fff0000u) != tag) {
+        if (++spins == (1u << 27)) __builtin_trap();
+        v = *word;
+    }
+    *word = 0;
+    return v;
+}
+
+template<int Stripes, Phase phase>
+__global__ void columns(Mailboxes peers, int rank, const std::uint16_t *src, unsigned int seq,
+                        std::uint16_t *output) {
+    constexpr int width = phase == Phase::Full ? 2048 : 256;
+    constexpr int stride = phase == Phase::Gather ? width : 2048;
+    constexpr int offset = phase == Phase::Gather ? 4096 : 0;
+    constexpr int height = phase == Phase::Full || Stripes <= 2 ? 16 : 32 / Stripes;
+    const int other = rank ^ (static_cast<int>(blockIdx.x) / Stripes);
+    const int first = (static_cast<int>(blockIdx.x) % Stripes) * lanes + static_cast<int>(threadIdx.x);
+    auto &local = peers.buffer[rank][seq & 1u];
+    auto &peer = peers.buffer[other][seq & 1u];
+    const auto *input = src + (phase == Phase::Scatter ? other * width : 0);
+    constexpr unsigned int run = 0x80000000u;
+    const auto tag = (seq % 32767u + 1u) << 16;
+    for (int item = first; item < (16 / height) * width; item += Stripes * lanes) {
+        const int row = item / width * height;
+        const int col = item % width;
+        const int entry = row * width + col;
+        const int start = row * stride + col;
+        std::uint16_t values[height];
+        bool same = true;
+#pragma unroll
+        for (int i = 0; i < height; ++i) {
+            values[i] = input[start + i * stride];
+            same = same && values[i] == values[0];
+        }
+        if (other != rank) {
+            auto *send = &peer.words[rank][offset + entry];
+            auto *recv = &local.words[other][offset + entry];
+            send[0] = tag | (same ? run : 0u) | values[0];
+            if (!same) {
+#pragma unroll
+                for (int i = 1; i < height; ++i) send[i * width] = tag | values[i];
+            }
+            const unsigned int word = read_tagged(recv, tag);
+            values[0] = static_cast<std::uint16_t>(word);
+#pragma unroll
+            for (int i = 1; i < height; ++i) {
+                values[i] = (word & run) ? values[0]
+                                         : static_cast<std::uint16_t>(read_tagged(recv + i * width, tag));
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < height; ++i) {
+            if constexpr (phase == Phase::Gather) {
+                output[(row + i) * 2048 + other * width + col] = values[i];
+            } else {
+                local.data[other][entry + i * width] = values[i];
+            }
+        }
+    }
+}
+
+template<Phase phase>
+int transport(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint16_t *x,
+              unsigned int epoch, int stripes, std::uint16_t *out) {
+    switch (stripes) {
+        case 1: columns<1, phase><<<ranks, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
+        case 2: columns<2, phase><<<ranks * 2, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
+        case 4: columns<4, phase><<<ranks * 4, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
+        default: columns<8, phase><<<ranks * 8, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+#endif
+
 void dispose(Group *g) {
     if (!g) return;
     int prev = -1;
@@ -214,7 +298,26 @@ extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t co
     auto *x = static_cast<const std::uint16_t *>(src);
     auto *base = &g->boxes.buffer[rank][epoch & 1u].data[0][0];
     std::int64_t strides[]{capacity, 1}, flat[]{1};
+#if defined(IX_PEER_COLUMNS)
+    if (count == capacity) {
 #ifdef IX_PEER_SCATTER
+        constexpr int chunk = capacity / ranks;
+        auto *middle = g->boxes.buffer[rank][epoch & 1u].reduced;
+        int rc = transport<Phase::Scatter>(g->boxes, rank, s, x, epoch, stripes, nullptr);
+        if (rc) return rc;
+        std::uint64_t shape[]{ranks, chunk}, output[]{chunk};
+        rc = kernels[variant](stream, {base, shape, strides}, {middle, output, flat});
+        if (rc) return rc;
+        return transport<Phase::Gather>(g->boxes, rank, s, middle, epoch, stripes,
+                                        static_cast<std::uint16_t *>(dst));
+#else
+        int rc = transport<Phase::Full>(g->boxes, rank, s, x, epoch, stripes, nullptr);
+        if (rc) return rc;
+        std::uint64_t shape[]{ranks, count}, output[]{count};
+        return kernels[variant](stream, {base, shape, strides}, {dst, output, flat});
+#endif
+    }
+#elif defined(IX_PEER_SCATTER)
     // The first publication completes before any write to the user's buffer,
     // so exact input/output aliasing remains safe on all ranks. Each rank
     // reduces 1/8 of the columns in exactly the same FP32 order as Full.
