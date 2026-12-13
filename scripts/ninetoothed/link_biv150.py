@@ -82,6 +82,7 @@ def main():
     p.add_argument("--base", type=Path, required=True, help="Previous expert library directory")
     p.add_argument("--headers", type=Path, nargs="+", required=True)
     p.add_argument("--tiles", type=Path, help="JSON map from operation to tile_warps")
+    p.add_argument("--split", type=Path, help="Complete matched-expert gate timing log")
     p.add_argument("--heads", type=Path, help="Successful measure_heads.py log with selected launches")
     p.add_argument("--small", type=Path, help="Explicitly selected small GEMM winners")
     p.add_argument("--jobs", type=int, default=4)
@@ -100,6 +101,16 @@ def main():
             assert name not in available
             available[name] = directory.resolve() / name, sha
     small = json.loads(args.small.read_text()) if args.small else None
+    split = {}
+    if args.split:
+        result = json.loads(args.split.read_text().splitlines()[-1])
+        name = result["best"]
+        if not result.get("complete") or not name.startswith("ix5_sgate_"):
+            raise ValueError("no verified improvement for matched routes")
+        n = int(name.split("_")[2]) // 10000
+        if n not in (2, 4, 8):
+            raise ValueError(name)
+        split = dict(sgate=name, sact=f"ix5_sact_{n * 10000}_1")
     heads = {}
     if args.heads:
         result = json.loads(args.heads.read_text().splitlines()[-1])
@@ -118,6 +129,16 @@ def main():
         print("constexpr int ix5_down_width =", int(variants["down"].split("_")[0]), ";", file=header)
         if small is not None:
             bind_small(header, small, available, sources)
+        if split:
+            for kind, name in sorted(split.items()):
+                d, sha = available[name]
+                if digest(d / "probe.so") != sha:
+                    raise ValueError(name)
+                sources.extend(sorted(f for f in d.glob("*.cpp") if not f.name.endswith(".tmp.cpp")))
+                print(f'#include "{d / (name + ".h")}"', file=header)
+                print(f'constexpr auto ix5_{kind} = launch_{name};', file=header)
+            print("constexpr int ix5_split_count =", n, ";", file=header)
+            print("#define INFINILM_IX_SPLIT_GATE 1", file=header)
         if heads:
             for kind, name in sorted(heads.items()):
                 d, sha = available[name]
@@ -150,7 +171,7 @@ def main():
     subprocess.run([cxx, "-shared", "-fPIC", *objects, "-L" + str(args.base), "-linfinilm_nt_experts",
                     "-L" + str(sdk / "lib64"), "-l:libcuda.so.1", "-lcudart", "-Wl,-z,defs",
                     "-Wl,-rpath,$ORIGIN", "-Wl,-soname," + lib.name, "-o", str(lib)], check=True)
-    manifest = {"tiles": variants, "small": small, "heads": heads, "sources": {s.name: digest(s) for s in sources},
+    manifest = {"tiles": variants, "small": small, "heads": heads, "split": split, "sources": {s.name: digest(s) for s in sources},
                 "experts": digest(args.base / "libinfinilm_nt_experts.so"), "library": digest(lib)}
     (out / "link.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(lib, digest(lib))

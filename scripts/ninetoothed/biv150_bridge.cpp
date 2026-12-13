@@ -67,9 +67,19 @@ static int project(void *stream, Count n, const void *x, const void *gate,
         auto act = view(activation, pairs, 64);
         rc = ix5_schedule(stream, route, plan, members);
         if (rc) return rc;
+#ifdef INFINILM_IX_SPLIT_GATE
+        // Projected outputs are dead until ix5_down. Use the same capacity
+        // for up to eight FP32 partials per column, with no extra allocations.
+        static_assert(ix5_split_count * 128 * sizeof(float) <= 2048 * sizeof(std::uint16_t));
+        auto partials = view(base + pairs * 128, ix5_split_count, pairs, 128);
+        rc = ix5_sgate(stream, hidden, w13, plan, members, partials, view(anchor, pairs * 32));
+        if (rc) return rc;
+        rc = ix5_sact(stream, partials, plan, act);
+#else
         rc = ix5_gate(stream, hidden, w13, plan, members, gated, view(anchor, pairs * 32));
         if (rc) return rc;
         rc = ix5_activate(stream, gated, act);
+#endif
         if (rc) return rc;
         rc = ix5_down(stream, act, w2, plan, members, projected,
                       view(anchor, pairs * (2048 / ix5_down_width)));
