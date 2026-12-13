@@ -178,6 +178,9 @@ target("_infinilm")
                     if os.getenv("INFINILM_NT_IX_PROMPT_DELTA") == "1" then
                         add_defines("INFINILM_NT_IX_PROMPT_DELTA")
                     end
+                    if os.getenv("INFINILM_NT_IX_STEP_TRIAL") == "1" then
+                        add_defines("INFINILM_NT_IX_STEP_TRIAL")
+                    end
                     if os.getenv("INFINILM_NT_IX_SHARED_HEADS") == "1" then
                         add_defines("INFINILM_NT_IX_SHARED_HEADS")
                     end

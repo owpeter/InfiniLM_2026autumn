@@ -34,6 +34,32 @@
 #include <stdexcept>
 #include <vector>
 
+#ifdef INFINILM_NT_IX_STEP_TRIAL
+#if !defined(INFINILM_NT_IX_STEP) || !defined(INFINILM_NT_IX_STREAM) || !defined(INFINILM_NT_IX_SHARED_HEADS)
+#error The step comparison requires all three checked DeltaNet paths
+#endif
+#include <atomic>
+namespace {
+// This build is for whole-generate comparisons only. The controller switches
+// paths between synchronous generate calls, never between two layers.
+struct alignas(64) Usage {
+    std::atomic<std::uint64_t> normal{0}, heads{0}, fused{0};
+};
+std::array<Usage, 8> usage;
+std::atomic<int> trial_arm{-1};
+} // namespace
+
+extern "C" __attribute__((visibility("default"))) int ix_step_trial(int next, std::uint64_t *out) {
+    if (!out || next < -1 || next > 2) return -2;
+    for (unsigned i = 0; i < usage.size(); ++i) {
+        out[3*i] = usage[i].normal.exchange(0);
+        out[3*i+1] = usage[i].heads.exchange(0);
+        out[3*i+2] = usage[i].fused.exchange(0);
+    }
+    return trial_arm.exchange(next);
+}
+#endif
+
 namespace infinilm::models::qwen3_next {
 
 Qwen3NextCausalConv1D::Qwen3NextCausalConv1D(
@@ -389,10 +415,15 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             && valid(first, DataType::kInt32, requests) && valid(last, DataType::kInt32, requests)
             && valid(a_log, DataType::kBFloat16, 4) && valid(bias, DataType::kBFloat16, 4)) {
 #ifdef INFINILM_NT_IX_STREAM
+#ifdef INFINILM_NT_IX_STEP_TRIAL
+            const int arm = trial_arm.load(std::memory_order_acquire);
+            const bool use_stream = arm == 2;
+#else
             static const bool use_stream = [] {
                 const char *v = std::getenv("INFINILM_IX_FUSED_GEMV");
                 return v && v[0] == '1' && v[1] == '\0';
             }();
+#endif
             if (use_stream && is_decode && seq_len == 1 && requests == 1 && hidden_states->numel() == 2048
                 && runtime.graphCaptureState() == infinilm::execution::graph::GraphManager::CaptureState::kInactive) {
                 // The one-row layout stores QKV, Z and the two four-head projections.
@@ -406,6 +437,10 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
                     packed_decode_weight_->data(), weight->data(), state->data(), first->data(), last->data(),
                     a_log->data(), bias->data(), packed_g->data(), packed_beta->data(), packed->data());
                 if (rc) throw std::runtime_error("TP8 streamed DeltaNet projection: " + std::to_string(rc));
+#ifdef INFINILM_NT_IX_STEP_TRIAL
+                if (trial_arm.load(std::memory_order_relaxed) >= 0)
+                    usage.at(device_.index()).fused.fetch_add(1, std::memory_order_relaxed);
+#endif
                 static std::once_flag reported;
                 std::call_once(reported, [] { std::fprintf(stderr, "[ix-stream] active 1544x2048\n"); });
                 INFINILM_TRACE_OP(NineToothedStreamDelta, conv_qkv);
@@ -416,10 +451,14 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
                 auto packed = layers::linear::dense_projection(runtime, hidden_states, packed_decode_weight_, std::nullopt);
                 IX_PHASE_MARK("delta_projection");
 #if defined(INFINILM_NT_IX_SHARED_HEADS) && defined(INFINILM_NT_IX_STEP) && defined(INFINILM_NT_IX_HEADS)
+#ifdef INFINILM_NT_IX_STEP_TRIAL
+                const bool share_heads = arm == 1;
+#else
                 static const bool share_heads = [] {
                     const char *v = std::getenv("INFINILM_IX_SHARED_HEADS");
                     return v && v[0] == '1' && v[1] == '\0';
                 }();
+#endif
                 if (share_heads && is_decode && seq_len == 1 && requests == 1
                     && device_.type() == Device::Type::kIluvatar && local_num_key_heads_ == 2
                     && local_num_value_heads_ == 4 && key_head_dim_ == 128 && value_head_dim_ == 128
@@ -437,6 +476,10 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
                             cu->data(), first->data(), last->data(), a_log->data(), bias->data(), pool->data(),
                             norm_->weight()->data(), scratch->data(), gated->data());
                         if (rc) throw std::runtime_error("shared DeltaNet head statistics: " + std::to_string(rc));
+#ifdef INFINILM_NT_IX_STEP_TRIAL
+                        if (trial_arm.load(std::memory_order_relaxed) >= 0)
+                            usage.at(device_.index()).heads.fetch_add(1, std::memory_order_relaxed);
+#endif
                         static std::once_flag reported;
                         std::call_once(reported, [] { std::fprintf(stderr, "[ix-shared-heads] active 1\n"); });
                         INFINILM_TRACE_OP(NineToothedDeltaSharedHeads, gated);
@@ -586,6 +629,10 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
                                        delta_initial_indices->data(), delta_final_indices->data(), z->data(),
                                        norm_->weight()->data(), delta_out->data(), gated->data());
                 if (rc) throw std::runtime_error("packed DeltaNet step failed: " + std::to_string(rc));
+#ifdef INFINILM_NT_IX_STEP_TRIAL
+                if (trial_arm.load(std::memory_order_relaxed) >= 0)
+                    usage.at(device_.index()).normal.fetch_add(1, std::memory_order_relaxed);
+#endif
                 static std::once_flag reported;
                 std::call_once(reported, [=] {
                     std::fprintf(stderr, "[ix-step] active %llu mode %d\n",
