@@ -15,6 +15,13 @@ struct Plan {
     // the invalid-ID sentinel. The sixth argument describes its work grid.
     decltype(&launch_infinilm_tp_prompt_gate) active_down = nullptr;
     int active_columns = 0;
+    // The guarded gate skips rows beyond total. Only pair it with a down
+    // projection that reads the same active range and zeroes the sentinel.
+    using GateGrid = int (*)(void*, NineToothedTensor, NineToothedTensor,
+        NineToothedTensor, NineToothedTensor, NineToothedTensor,
+        NineToothedTensor, NineToothedTensor);
+    GateGrid active_gate = nullptr;
+    int gate_columns = 0;
 };
 #include "plans.inc"
 
@@ -58,11 +65,17 @@ extern "C" int ix_grouped_run(const char* name, int device, void* stream, std::u
         return ix_v3_prompt(device, stream, tokens, hidden, w13, w2, scores, ids, scratch, output);
     const WideLayout l(tokens, plan->width);
     const auto columns = plan->active_columns;
-    if (!plan->gate || !plan->sum || (plan->down != nullptr) == (plan->active_down != nullptr))
+    if (!plan->sum || (plan->gate != nullptr) == (plan->active_gate != nullptr)
+        || (plan->down != nullptr) == (plan->active_down != nullptr))
         return -1;
     if (plan->active_down ? (columns != 64 && columns != 128 && columns != 256) : columns != 0)
         return -1;
+    const auto gcols = plan->gate_columns;
+    if (plan->active_gate ? (!plan->active_down || (gcols != 16 && gcols != 32 && gcols != 64)) : gcols != 0)
+        return -1;
     const auto anchors = columns ? l.rows / plan->width * (1024 / columns) : 0;
+    const auto gate_work = gcols ? l.rows / plan->width * (64 / gcols) : 0;
+    if (gate_work > anchors) return -2;
     // Layout sizes are expressed in BF16 elements, grid entries are int32.
     if (l.elements() + 2 * anchors > Layout(tokens).elements()) return -2;
     auto s = static_cast<cudaStream_t>(stream);
@@ -95,14 +108,22 @@ extern "C" int ix_grouped_run(const char* name, int device, void* stream, std::u
     NineToothedTensor projected{act + l.rows * 64, projected_shape, proj_pitch};
     NineToothedTensor experts{base + l.experts, blocks, flat};
     NineToothedTensor total{base + l.total, scalar, flat};
-    int rc = plan->gate(stream, {const_cast<void*>(hidden), x_shape, pitch},
-        {const_cast<void*>(w13), w13_shape, w13_pitch}, {base + l.sorted, rows, flat},
-        experts, total, activated);
+    NineToothedTensor x{const_cast<void*>(hidden), x_shape, pitch};
+    NineToothedTensor w_gate{const_cast<void*>(w13), w13_shape, w13_pitch};
+    NineToothedTensor ordered{base + l.sorted, rows, flat};
+    // The two grid launches use the same stream. No storage grows, no host
+    // readback of the number of assigned rows is necessary.
+    auto *anchor = act + l.rows * (64 + 1024);
+    std::uint64_t gate_grid_shape[]{gate_work};
+    int rc = plan->active_gate
+        ? plan->active_gate(stream, x, w_gate, ordered, experts, total, activated,
+                            {anchor, gate_grid_shape, flat})
+        : plan->gate(stream, x, w_gate, ordered, experts, total, activated);
     if (rc) return rc;
     auto matrix = static_cast<std::uint16_t*>(const_cast<void*>(w2));
     auto y = static_cast<std::uint16_t*>(output);
     std::uint64_t grid_shape[]{anchors};
-    NineToothedTensor grid{act + l.rows * (64 + 1024), grid_shape, flat};
+    NineToothedTensor grid{anchor, grid_shape, flat};
     // Both the projected values and the grid are private to this stream.
     for (int col = 0; col < 2048; col += 1024) {
         NineToothedTensor w{matrix + col * 64, w2_shape, w2_pitch};

@@ -22,6 +22,11 @@ int main() {
                 assert(l.rows % width == 0);
                 assert(l.elements() % 2 == 0);
                 assert(l.elements() + 2 * anchors <= Layout(n).elements());
+                for (Count gate : {16, 32, 64}) {
+                    const auto work = l.rows / width * (64 / gate);
+                    assert(work > 0 && work <= anchors);
+                    assert((work - 1) / (64 / gate) == l.rows / width - 1);
+                }
             }
             assert(l.rows >= l.pairs + 512 * (width - 1) + width && !(l.rows % width));
             assert(l.sorted >= l.pairs && l.experts >= l.sorted + l.rows);
