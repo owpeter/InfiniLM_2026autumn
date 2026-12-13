@@ -18,6 +18,10 @@ public:
 
     Output forward(const Input &input, global_state::ForwardContext &forward_context) const override;
 
+#ifdef INFINILM_NT_IX_RANK_MAX
+    Output forward_sampled(const Input &input, global_state::ForwardContext &forward_context,
+                           infinilm::runtime::Tensor *ids) const;
+#endif
     void reset_cache(const cache::CacheConfig *cache_config,
                      global_state::ForwardContext &forward_context,
                      backends::AttentionBackend attention_backend,

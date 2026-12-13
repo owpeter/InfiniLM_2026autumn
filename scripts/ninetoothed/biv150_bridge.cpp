@@ -266,6 +266,22 @@ extern "C" int ix_compressed_sum(void *stream, Count count, const void *src, voi
 #ifdef INFINILM_IX_TUNED_LINKED
 #include "nt_ix_tuned.h"
 
+extern "C" Count ix_rank_size(Count n) {
+    return 2 * vocab_fn(n).parts;
+}
+
+extern "C" int ix_shard_max(void *stream, Count n, const void *scores, void *candidates) {
+    const auto fn = vocab_fn(n);
+    if (!fn.shard || !scores || !candidates) return -1;
+    return fn.shard(stream, view(scores, n, 18992), view(candidates, n, fn.parts, 2));
+}
+
+extern "C" int ix_rank_resolve(void *stream, Count n, const void *candidates, void *indices) {
+    const auto fn = vocab_fn(n);
+    if (!fn.resolve || !candidates || !indices) return -1;
+    return fn.resolve(stream, view(candidates, 8, n, fn.parts, 2), view(indices, n));
+}
+
 extern "C" int ix_addnorm(void *stream, Count tokens, float eps, void *x, void *residual, const void *weight) {
     auto fn = norm_fn(tokens);
     if (!fn) return 1;

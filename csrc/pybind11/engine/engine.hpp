@@ -139,6 +139,13 @@ inline void bind_infer_engine(py::module &m) {
                 const auto frozen_input = input; // copy native values/properties while GIL still held
                 py::gil_scoped_release release;
                 return self.forward(frozen_input); }, "Run inference on all ranks with arbitrary arguments")
+#ifdef INFINILM_NT_IX_RANK_MAX
+        .def("_forward_sampled", [](InferEngine &self, const InferEngine::Input &input) -> InferEngine::Output {
+                auto frozen_input = input;
+                frozen_input.tokens_only = true;
+                py::gil_scoped_release release;
+                return self.forward(frozen_input); }, "Request only the sampled token IDs")
+#endif
         .def("reset_cache", [](InferEngine &self, std::shared_ptr<cache::CacheConfig> cfg) { self.reset_cache(cfg ? cfg.get() : nullptr); }, py::arg("cache_config") = py::none(), py::call_guard<py::gil_scoped_release>())
         .def("get_kv_cache", &InferEngine::get_kv_cache, py::call_guard<py::gil_scoped_release>(), "Get per-rank kv cache list")
         .def("get_nsa_pool_epoch", [](InferEngine &self) {

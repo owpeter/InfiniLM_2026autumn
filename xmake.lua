@@ -150,6 +150,9 @@ target("_infinilm")
                 add_defines("INFINILM_NT_IX_SMALL")
                 if os.getenv("INFINILM_NT_IX_TUNED") == "1" then
                     add_defines("INFINILM_NT_IX_TUNED")
+                    if os.getenv("INFINILM_NT_IX_RANK_MAX") == "1" then
+                        add_defines("INFINILM_NT_IX_RANK_MAX")
+                    end
                 end
                 if os.getenv("INFINILM_NT_IX_CODEC") == "1" and os.getenv("INFINILM_NT_IX_PEER") == "1" then
                     add_defines("INFINILM_NT_IX_CODEC")

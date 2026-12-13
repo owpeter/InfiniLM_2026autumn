@@ -99,6 +99,9 @@ public:
 
         std::optional<nsa::Snapshot> nsa_owner_snapshot;
 
+        // The native forward API always retains its original full result.
+        bool tokens_only{false};
+
         infinilm::InfinilmModel::Input to_model_input(
             infinilm::runtime::Device device,
             ForwardContext &forward_context,

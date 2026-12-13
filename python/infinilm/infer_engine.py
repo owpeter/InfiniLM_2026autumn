@@ -481,9 +481,11 @@ class InferEngine(_infinilm.InferEngine):
             tgt_sizes = convert_tensor_list(tgt_sizes)
             image_grid_thw = convert_tensor_list(image_grid_thw)
 
+            # This API only returns token IDs. forward_raw below always requests
+            # the original model output, including all vocabulary scores.
+            run = getattr(super(), "_forward_sampled", super().forward)
             return infinicore.Tensor(
-                super()
-                .forward(
+                run(
                     self._build_input(
                         input_ids,
                         position_ids=position_ids,

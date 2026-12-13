@@ -78,6 +78,41 @@ class Tuning(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read_profiles([invalid], self.available)
 
+    def test_rank_max(self):
+        def fastest(op, width):
+            key = f"ix5_{op}_{width}_2"
+            folder = self.root / key
+            folder.mkdir(exist_ok=True)
+            (folder / "probe.so").write_text(op)
+            self.available[key] = folder, sha(folder / "probe.so")
+            return key
+
+        def choices(n):
+            tests = {}
+            for w in (256, 512, 1024, 2048, 4096):
+                a, b = fastest("shard", w), fastest("resolve", w)
+                us = 1 if w == 1024 else 3
+                tests[w] = dict(us=us + 2, words=n * 2 * ((18992 + w - 1) // w), first=a, second=b,
+                                shard={a: dict(device=us)}, resolve={b: dict(device=2)})
+            return dict(rows=n, choices=tests)
+
+        records = [choices(n) for n in (1, 3, 16)]
+        receipt = dict(complete=True, schedule={1: 1024, 3: 1024, 16: 1024}, probes=self.digest)
+        result = read_profiles([self.log(*records, receipt)], self.available)
+        header = self.emit(result)
+        self.assertIn("return {19, launch_ix5_shard_1024_2", header)
+        self.assertNotIn("ix5_shard_2048", header)
+        result["vocab"]["16"][1] = "ix5_resolve_256_2"
+        with self.assertRaises(ValueError):
+            self.emit(result)
+        receipt["schedule"][16] = 512
+        with self.assertRaises(ValueError):
+            read_profiles([self.log(*records, receipt)], self.available)
+        receipt["schedule"][16] = 1024
+        records[0]["choices"][1024]["words"] -= 1
+        with self.assertRaises(ValueError):
+            read_profiles([self.log(*records, receipt)], self.available)
+
     def test_bad_layout(self):
         add, mm, join, other, prep, scan, gate, down = self.available
         for invalid in ({"sliced": {"dense_16_2048_512": [mm, other]}},

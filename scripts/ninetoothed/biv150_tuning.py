@@ -15,7 +15,33 @@ def read_profiles(paths, available):
         if not records or not records[-1].get("complete"):
             raise ValueError(f"missing validation summary in {path}")
         report = records[-1]
-        if "choices" in report:
+        if "choices" in records[0] and "probes" in report:
+            group, choices = "vocab", {}
+            identity = report["probes"]
+            if set(report["schedule"]) != {"1", "3", "16"}:
+                raise ValueError("incomplete rank-local argmax tests")
+            for tag, width in report["schedule"].items():
+                [row] = [rec for rec in records if rec.get("rows") == int(tag)]
+                options = row["choices"]
+                if set(options) != {"256", "512", "1024", "2048", "4096"}:
+                    raise ValueError("missing vocabulary widths")
+                for key, pick in options.items():
+                    if pick["words"] != 2 * int(tag) * ((18992 + int(key) - 1) // int(key)):
+                        raise ValueError("wrong vocabulary gather count")
+                    duration = 0
+                    for kind, field in (("shard", "first"), ("resolve", "second")):
+                        timings = pick[kind]
+                        fastest = min(timings, key=lambda k: timings[k]["device"])
+                        if not fastest.startswith(f"ix5_{kind}_{key}_") or pick[field] != fastest:
+                            raise ValueError("unverified rank-local selection")
+                        duration += timings[fastest]["device"]
+                    if not 0 < duration < 10000 or duration != pick["us"]:
+                        raise ValueError("invalid rank-local timing")
+                if str(width) != min(options, key=lambda k: options[k]["us"]):
+                    raise ValueError("unverified vocabulary width")
+                candidate = options[str(width)]
+                choices[tag] = [candidate["first"], candidate["second"]]
+        elif "choices" in report:
             group, choices = "addnorm", report["choices"]
             identity = records[0]["probes"]
             for tag, name in choices.items():
@@ -79,7 +105,7 @@ def emit_tuning(header, schedules, available, sources, split):
             bound.add(name)
         return int(fields[2])
 
-    if set(schedules) - {"wide", "sliced", "staged", "addnorm"}:
+    if set(schedules) - {"wide", "sliced", "staged", "addnorm", "vocab"}:
         raise ValueError("unknown tuning group")
     for op, name in sorted(schedules.get("wide", {}).items()):
         if op not in ("gate", "down"):
@@ -121,6 +147,15 @@ def emit_tuning(header, schedules, available, sources, split):
         bind(scan, "dscan")
         stage.append((batch, tokens, prep, scan))
 
+    vocab = []
+    for tag, (start, finish) in sorted(schedules.get("vocab", {}).items()):
+        width = bind(start, "shard")
+        if int(tag) not in (1, 3, 16) or width not in (256, 512, 1024, 2048, 4096):
+            raise ValueError("invalid distributed vocabulary shape")
+        if bind(finish, "resolve") != width:
+            raise ValueError("incompatible rank-local reductions")
+        vocab.append((int(tag), (18992 + width - 1) // width, start, finish))
+
     emit("#define INFINILM_IX_TUNED_LINKED 1")
     for f, n in (("Norm", 5), ("Parts", 3), ("Combine", 2), ("Prepare", 6), ("Scan", 11)):
         emit(f"using {f}Fn = NineToothedResult (*)(NineToothedStream" + ", NineToothedTensor" * n + ");")
@@ -137,4 +172,9 @@ def emit_tuning(header, schedules, available, sources, split):
     emit("inline Staged staged_fn(unsigned long long n, unsigned long long t) {")
     for n, t, prep, scan in stage:
         emit(f"    if (n == {n} && t == {t}) return {{launch_{prep}, launch_{scan}}};")
+    emit("    return {};\n}")
+    emit("struct Vocab { unsigned parts; CombineFn shard; CombineFn resolve; };")
+    emit("inline Vocab vocab_fn(unsigned long long n) {")
+    for n, parts, start, finish in vocab:
+        emit(f"    if (n == {n}) return {{{parts}, launch_{start}, launch_{finish}}};")
     emit("    return {};\n}")

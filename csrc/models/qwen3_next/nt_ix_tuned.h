@@ -5,6 +5,11 @@
 // Optional private AOT dispatch. It is legal to link an empty table.
 // Values returned by the size queries are FP32 element counts or zero.
 extern "C" {
+// FP32 elements per token on a single rank. Zero selects full logits.
+std::uint64_t ix_rank_size(std::uint64_t n);
+int ix_shard_max(void *stream, std::uint64_t n, const void *scores, void *candidates);
+int ix_rank_resolve(void *stream, std::uint64_t n, const void *candidates, void *indices);
+
 int ix_addnorm(void *stream, std::uint64_t tokens, float eps, void *x, void *residual, const void *weight);
 std::uint64_t ix_sliced_size(std::uint64_t d, std::uint64_t k);
 int ix_sliced(void *stream, std::uint64_t d, std::uint64_t k, const void *x, const void *w,

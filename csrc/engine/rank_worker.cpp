@@ -1,4 +1,7 @@
 #include "rank_worker.hpp"
+#ifdef INFINILM_NT_IX_RANK_MAX
+#include "../models/qwen3_next/qwen3_next_for_causal_lm.hpp"
+#endif
 #include "../engine/distributed/communication_group.hpp"
 #include "../layers/moe/ep/ep_config.hpp"
 #include "../models/model_factory.hpp"
@@ -859,6 +862,16 @@ void RankWorker::thread_loop() {
                                     hidden_states = output->hidden_states;
                                 }
                             }
+                            const bool parameter_greedy = local_args.sampling_rows.has_value()
+                                ? std::all_of(local_args.sampling_rows->begin(), local_args.sampling_rows->end(),
+                                              [](const auto &row) {
+                                                  return std::get<1>(row) == 0.0f || std::get<2>(row) == 1
+                                                      || std::get<0>(row) == 0.0f;
+                                              })
+                                : local_args.top_p == 0.0f || local_args.top_k == 1 || local_args.temperature == 0.0f;
+#ifdef INFINILM_NT_IX_RANK_MAX
+                            infinilm::runtime::Tensor direct_ids;
+#endif
                             // Fall back to eager mode
                             if (!logits) {
                                 auto model_args = effective_args.to_model_input(
@@ -928,7 +941,18 @@ void RankWorker::thread_loop() {
                                         effective_args.input_offsets, local_args.cu_seqlens,
                                         effective_args.block_tables, local_args.slot_mapping);
                                 }
+#ifdef INFINILM_NT_IX_RANK_MAX
+                                const bool token_request = local_args.tokens_only && parameter_greedy
+                                    && !local_args.sample_all_positions && !local_args.target_hidden_states
+                                    && rank_info_.pp_size == 1 && rank_info_.tp_size == 8 && !nsa_pool_epoch_;
+                                auto *qwen = token_request
+                                    ? dynamic_cast<infinilm::models::qwen3_next::Qwen3NextForCausalLM *>(model_.get())
+                                    : nullptr;
+                                auto model_output = qwen ? qwen->forward_sampled(model_args, forward_context_, &direct_ids)
+                                                         : model_->forward(model_args, forward_context_);
+#else
                                 auto model_output = model_->forward(model_args, forward_context_);
+#endif
                                 logits = model_output.logits;
                                 hidden_states = model_output.hidden_states;
                             }
@@ -963,6 +987,21 @@ void RankWorker::thread_loop() {
                                 continue;
                             }
 
+#ifdef INFINILM_NT_IX_RANK_MAX
+                            if (direct_ids && rank_info_.tp_rank == 0) {
+                                const auto n = effective_args.input_offsets.value()->size(0) - 1;
+                                if (direct_ids->numel() != n || logits)
+                                    throw std::runtime_error("Distributed greedy result layout mismatch");
+                                // Keep the RNG state aligned for a later stochastic request.
+                                if (!local_args.random_values.has_value()) {
+                                    for (size_t i = 0; i < n; ++i)
+                                        (void)std::uniform_real_distribution<float>(0, 1)(rng_);
+                                }
+                                auto ids = direct_ids->to(*runtime_, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+                                runtime_->syncStream();
+                                output_ = Output{ids, {}, hidden_states, std::move(graph_execution), eager_reason};
+                            } else
+#endif
                             // Random sampling (rank 0 only)
                             if (rank_info_.tp_rank == 0) {
                                 auto temperature{local_args.temperature};
@@ -983,15 +1022,6 @@ void RankWorker::thread_loop() {
                                 const size_t n_out = sample_all_positions ? static_cast<size_t>(input_offsets[n_req]) : n_req;
                                 auto output_ids{infinilm::runtime::Tensor::empty(*runtime_, {n_out}, infinilm::runtime::DataType::kInt64)};
 
-                                const bool parameter_greedy = local_args.sampling_rows.has_value()
-                                                                ? std::all_of(local_args.sampling_rows->begin(),
-                                                                              local_args.sampling_rows->end(),
-                                                                              [](const auto &row) {
-                                                                                  return std::get<1>(row) == 0.0f
-                                                                                      || std::get<2>(row) == 1
-                                                                                      || std::get<0>(row) == 0.0f;
-                                                                              })
-                                                                : top_p == 0.0f || top_k == 1 || temperature == 0.0f;
                                 const bool batch_greedy = parameter_greedy
                                                        && n_out > 0
                                                        && logits_positions == n_out
