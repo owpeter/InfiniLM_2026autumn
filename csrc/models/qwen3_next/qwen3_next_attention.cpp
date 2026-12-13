@@ -174,8 +174,8 @@ infinilm::runtime::Tensor Qwen3NextAttention::forward_paged_(const infinilm::run
         && v->dtype() == q_proj_out->dtype() && q_proj_out->stride(1) == 1536
         && q_proj_out->stride(2) == 1 && k->stride(1) == 1536 && k->stride(2) == 1
         && v->stride(1) == 1536 && v->stride(2) == 1
-        && static_cast<const std::uint16_t *>(q_proj_out->data()) + 1024 == k->data()
-        && static_cast<const std::uint16_t *>(q_proj_out->data()) + 1280 == v->data()
+        && q_proj_out->data() + 1024 * sizeof(std::uint16_t) == k->data()
+        && q_proj_out->data() + 1280 * sizeof(std::uint16_t) == v->data()
         && position_ids && position_ids->device() == runtime.device() && position_ids->is_contiguous()
         && position_ids->dtype() == DataType::kInt64
         && (position_ids->shape() == Shape{seq_len} || position_ids->shape() == Shape{1, seq_len})
@@ -192,7 +192,7 @@ infinilm::runtime::Tensor Qwen3NextAttention::forward_paged_(const infinilm::run
             && qw->shape() == Shape{256} && kw->shape() == Shape{256}
             && table->shape() == Shape{rotary_emb_->max_seq_len(), 32} && sin->shape() == table->shape()
             && table->stride(0) == 64 && table->stride(1) == 1 && sin->stride(0) == 64
-            && sin->stride(1) == 1 && static_cast<const std::uint16_t *>(table->data()) + 32 == sin->data()) {
+            && sin->stride(1) == 1 && table->data() + 32 * sizeof(std::uint16_t) == sin->data()) {
             runtime.assertOwnerThread();
             auto qk = Tensor::empty(runtime, {3 * seq_len, 256}, DataType::kBFloat16);
             if (ix_qk(runtime.stream(), seq_len, table->size(0), q_proj_out->data(), qw->data(), kw->data(),
