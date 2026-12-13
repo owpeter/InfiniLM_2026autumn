@@ -143,6 +143,10 @@ target("_infinilm")
             add_defines("INFINILM_NT_PARALLEL_PROMPT")
             add_links("infinilm_nt_prompt")
         end
+        if os.getenv("INFINILM_NT_BIV150") == "1" then
+            add_defines("INFINILM_NT_BIV150")
+            add_links("infinilm_nt_biv150")
+        end
         add_links("infinilm_nt_experts")
     end
 
