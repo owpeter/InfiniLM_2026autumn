@@ -42,10 +42,10 @@ extern "C" int ix_route(void *stream, Count n, const void *packed,
                  view(logit, n, 1), view(scores, n, 10));
 }
 
-extern "C" int ix_project(void *stream, Count n, const void *x, const void *gate,
+static int project(void *stream, Count n, const void *x, const void *gate,
                          const void *down, const void *ids, const void *scores,
                          const void *shared, const void *logit, void *scratch,
-                         void *out, int grouped) {
+                         void *out, int grouped, const void *shared_weight) {
     if (!n || n > 64 || !x || !gate || !down || !ids || !scores || !shared ||
         !logit || !scratch || !out || (grouped && n != 16)) return -1;
     const Count pairs = n * 10;
@@ -79,9 +79,50 @@ extern "C" int ix_project(void *stream, Count n, const void *x, const void *gate
         rc = launch_ix_down4_nk_n128k16w2(stream, gated, w2, route, projected);
     }
     if (rc) return rc;
+#ifdef INFINILM_IX_SMALL_LINKED
+    if (shared_weight) {
+        auto fn = shared_fn(static_cast<int>(n));
+        if (!fn) return -1;
+        return fn(stream, view(shared, n, 64), view(shared_weight, 2048, 64), projected,
+                  view(scores, n, 10), view(logit, n, 1), view(out, n, 2048));
+    }
+#endif
     return ix5_mix(stream, projected, view(scores, n, 10), view(shared, n, 2048),
                    view(logit, n, 1), view(out, n, 2048));
 }
+
+extern "C" int ix_project(void *stream, Count n, const void *x, const void *gate,
+                         const void *down, const void *ids, const void *scores,
+                         const void *shared, const void *logit, void *scratch,
+                         void *out, int grouped) {
+    return project(stream, n, x, gate, down, ids, scores, shared, logit, scratch, out, grouped, nullptr);
+}
+
+#ifdef INFINILM_IX_SMALL_LINKED
+#include "nt_ix_small.h"
+
+extern "C" int ix_dense(void *stream, Count n, Count d, Count k,
+                         const void *x, const void *w, void *out) {
+    if ((n != 1 && n != 16) || d > 18992 || k > 2048) return 1;
+    auto fn = dense_fn(static_cast<int>(n), static_cast<int>(d), static_cast<int>(k));
+    if (!fn) return 1;
+    if (!x || !w || !out || out == x || out == w) return -1;
+    return fn(stream, view(x, n, k), view(w, d, k), view(out, n, d)) ? -1 : 0;
+}
+
+extern "C" int ix_has_shared(Count n) {
+    return (n == 1 || n == 16) && shared_fn(static_cast<int>(n)) != nullptr;
+}
+
+extern "C" int ix_project_shared(void *stream, Count n, const void *x, const void *gate,
+                                 const void *down, const void *ids, const void *scores,
+                                 const void *activation, const void *shared_weight,
+                                 const void *logit, void *scratch, void *out, int grouped) {
+    if (!ix_has_shared(n) || !shared_weight) return -1;
+    return project(stream, n, x, gate, down, ids, scores, activation, logit, scratch, out,
+                   grouped, shared_weight);
+}
+#endif
 
 extern "C" int ix_merge(void *stream, Count n, const void *routed,
                        const void *shared, const void *logit, void *out) {

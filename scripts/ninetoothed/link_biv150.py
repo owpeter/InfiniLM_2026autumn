@@ -17,6 +17,57 @@ def digest(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
+def bind_small(header, schedule, available, sources):
+    # Generate a shape-exact switch. Integer shape checks and the manifest
+    # lookup also prevent injecting arbitrary expressions into the C++ file.
+    dense, shared = [], []
+    used = set()
+    for tag, name in sorted(schedule.items()):
+        kind, *shape = tag.split("_")
+        dims = tuple(map(int, shape))
+        if dims not in ((1,), (16,)) and (len(dims) != 3 or dims[0] not in (1, 16)):
+            raise ValueError(tag)
+        n = dims[0]
+        if kind == "dense":
+            _, d, k = dims
+            if (d, k) not in ((1544, 2048), (1536, 2048), (672, 2048),
+                               (2048, 512), (2048, 64), (18992, 2048)):
+                raise ValueError(tag)
+            allowed = {"mv" + str(k)}
+            if n == 16:
+                allowed.add("mm" + str(k))
+            dense.append((n, d, k, name))
+        elif kind == "shared" and len(dims) == 1:
+            allowed = {"sharedv"} if n == 1 else {"sharedv", "sharedm"}
+            shared.append((n, name))
+        else:
+            raise ValueError(tag)
+        if name.split("_")[1] not in allowed:
+            raise ValueError(f"incompatible small tile {tag}/{name}")
+        if name in used:
+            continue
+        used.add(name)
+        folder, expected = available[name]
+        if digest(folder / "probe.so") != expected:
+            raise ValueError(name)
+        sources.extend(sorted(p for p in folder.glob("*.cpp") if not p.name.endswith(".tmp.cpp")))
+        print(f'#include "{folder / (name + ".h")}"', file=header)
+    print("#define INFINILM_IX_SMALL_LINKED 1", file=header)
+    print("using DenseFn = NineToothedResult (*)(NineToothedStream, NineToothedTensor,"
+          " NineToothedTensor, NineToothedTensor);", file=header)
+    print("using SharedFn = NineToothedResult (*)(NineToothedStream, NineToothedTensor,"
+          " NineToothedTensor, NineToothedTensor, NineToothedTensor, NineToothedTensor,"
+          " NineToothedTensor);", file=header)
+    print("inline DenseFn dense_fn(int n, int d, int k) {", file=header)
+    for n, d, k, name in dense:
+        print(f"    if (n == {n} && d == {d} && k == {k}) return launch_{name};", file=header)
+    print("    return nullptr;\n}", file=header)
+    print("inline SharedFn shared_fn(int n) {", file=header)
+    for n, name in shared:
+        print(f"    if (n == {n}) return launch_{name};", file=header)
+    print("    return nullptr;\n}", file=header)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("out", type=Path)
@@ -24,6 +75,7 @@ def main():
     p.add_argument("--base", type=Path, required=True, help="Previous expert library directory")
     p.add_argument("--headers", type=Path, nargs="+", required=True)
     p.add_argument("--tiles", type=Path, help="JSON map from operation to tile_warps")
+    p.add_argument("--small", type=Path, help="Explicitly selected small GEMM winners")
     p.add_argument("--jobs", type=int, default=4)
     args = p.parse_args()
     out = args.out.resolve()
@@ -39,6 +91,7 @@ def main():
         for name, sha in manifest["binaries"].items():
             assert name not in available
             available[name] = directory.resolve() / name, sha
+    small = json.loads(args.small.read_text()) if args.small else None
     sources = []
     with (out / "ix5_bindings.h").open("x") as header:
         for kind, settings in variants.items():
@@ -49,6 +102,8 @@ def main():
             print(f'#include "{d / (name + ".h")}"', file=header)
             print(f'constexpr auto ix5_{kind} = launch_{name};', file=header)
         print("constexpr int ix5_down_width =", int(variants["down"].split("_")[0]), ";", file=header)
+        if small is not None:
+            bind_small(header, small, available, sources)
     root = Path(__file__).resolve().parents[2]
     sources.append(Path(__file__).with_name("biv150_bridge.cpp").resolve())
     cxx = os.environ.get("CXX", "g++")
@@ -68,7 +123,7 @@ def main():
     subprocess.run([cxx, "-shared", "-fPIC", *objects, "-L" + str(args.base), "-linfinilm_nt_experts",
                     "-L" + str(sdk / "lib64"), "-l:libcuda.so.1", "-lcudart", "-Wl,-z,defs",
                     "-Wl,-rpath,$ORIGIN", "-Wl,-soname," + lib.name, "-o", str(lib)], check=True)
-    manifest = {"tiles": variants, "sources": {s.name: digest(s) for s in sources},
+    manifest = {"tiles": variants, "small": small, "sources": {s.name: digest(s) for s in sources},
                 "experts": digest(args.base / "libinfinilm_nt_experts.so"), "library": digest(lib)}
     (out / "link.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(lib, digest(lib))

@@ -215,16 +215,28 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
             const int routing = ix_route(stream, count, projection->data(), ids->data(),
                                          act->data(), logit->data(), scores->data(), mode);
             if (routing) throw std::runtime_error("TP8 fused router: " + std::to_string(routing));
-            auto shared = layers::linear::dense_projection(runtime, act, down.weight(), std::nullopt);
             if (direct) {
                 auto scratch = alloc(10 * ix::scratch_width);
-                const int rc = ix_project(stream, count, hidden_states->data(), weights.packed_w13->data(),
-                    weights.packed_w2->data(), ids->data(), scores->data(), shared->data(), logit->data(),
-                    scratch->data(), mixed->data(), count == 16 && ix::enabled(ix::MatchExperts));
+                const bool grouped = count == 16 && ix::enabled(ix::MatchExperts);
+                int rc;
+#ifdef INFINILM_NT_IX_SMALL
+                if (ix_has_shared(count)) {
+                    rc = ix_project_shared(stream, count, hidden_states->data(), weights.packed_w13->data(),
+                        weights.packed_w2->data(), ids->data(), scores->data(), act->data(), down.weight()->data(),
+                        logit->data(), scratch->data(), mixed->data(), grouped);
+                } else
+#endif
+                {
+                    auto shared = layers::linear::dense_projection(runtime, act, down.weight(), std::nullopt);
+                    rc = ix_project(stream, count, hidden_states->data(), weights.packed_w13->data(),
+                        weights.packed_w2->data(), ids->data(), scores->data(), shared->data(), logit->data(),
+                        scratch->data(), mixed->data(), grouped);
+                }
                 if (rc) throw std::runtime_error("TP8 routed projection: " + std::to_string(rc));
             }
 #ifdef INFINILM_NT_PARALLEL_PROMPT
             else {
+                auto shared = layers::linear::dense_projection(runtime, act, down.weight(), std::nullopt);
                 const nt_prompt::Layout layout(count);
                 auto scratch = Tensor::empty(runtime, {layout.elements()}, DataType::kBFloat16);
                 auto routed = alloc(2048);

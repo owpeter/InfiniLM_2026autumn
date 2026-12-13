@@ -1,6 +1,9 @@
 #pragma once
 
 #include "../../execution/submit.hpp"
+#ifdef INFINILM_NT_IX_SMALL
+#include "../../models/qwen3_next/nt_ix_small.h"
+#endif
 #include <base/fill.h>
 #include <base/gemm.h>
 #include <base/matmul_weight_nz.h>
@@ -60,6 +63,28 @@ inline infinilm::runtime::Tensor dense_projection(
     }
     if (!output) {
         output = infinilm::runtime::Tensor::empty(runtime, shape, dtype);
+#ifdef INFINILM_NT_IX_SMALL
+        // The private AOT table contains only measured exact shapes. Do
+        // not change transpose, bias, mixed dtype or caller-owned outputs.
+        if (!packed && !bias && alpha == 1.0F
+            && runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
+            && !runtime.isGraphRecording()
+            && runtime.graphCaptureState() == infinilm::execution::graph::GraphManager::CaptureState::kInactive
+            && dtype == infinilm::runtime::DataType::kBFloat16 && input->dtype() == dtype
+            && weight->dtype() == dtype && input->is_contiguous() && weight->is_contiguous()
+            && weight->size(1) > 0 && input->size(input->ndim() - 1) == weight->size(1)) {
+            const auto rows = input->numel() / weight->size(1);
+            if (rows == 1 || rows == 16) {
+                const int rc = ix_dense(runtime.stream(), rows, weight->size(0), weight->size(1),
+                                        input->data(), weight->data(), output->data());
+                if (rc < 0) throw std::runtime_error("NineToothed BI-V150 projection failed");
+                if (rc == 0) {
+                    INFINILM_TRACE_OP(NineToothedSmallProjection, output);
+                    return output;
+                }
+            }
+        }
+#endif
     }
     const auto packed_weight = packed ? weight : weight->permute({1, 0});
     infinilm::runtime::Size rows = 1;
