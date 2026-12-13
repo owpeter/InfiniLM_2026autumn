@@ -9,7 +9,7 @@ out=$(realpath "$out")
 sdk=${COREX_HOME:-/usr/local/corex}
 inc="$here/../../csrc/engine/distributed"
 cd "$out"
-python -B - "$aot" "${IX_PEER_PANEL_DIR:-}" <<'PY'
+python -B - "$aot" "${IX_PEER_PANEL_DIR:-}" "${IX_PEER_BULK_DIR:-}" <<'PY'
 import hashlib
 import json
 from pathlib import Path
@@ -26,18 +26,20 @@ with open('peer_tiles.inc', 'x') as f:
     for n in variants:
         print('    launch_' + n + ',', file=f)
     print('};', file=f)
-    if sys.argv[2]:
-        wide = Path(sys.argv[2]).resolve(strict=True)
+    for arg, tag, pitch in ((sys.argv[2], "panel", 65536), (sys.argv[3], "bulk", 1048576)):
+        if not arg:
+            continue
+        wide = Path(arg).resolve(strict=True)
         data = json.loads((wide / 'manifest.json').read_text())
-        names = [v.replace('sum8_', 'panel8_') for v in variants]
-        if (data['lower_only'] or data['pitch'] != 65536 or set(data['binaries']) != set(names)
+        names = [v.replace('sum8_', tag + '8_') for v in variants]
+        if (data['lower_only'] or data['pitch'] != pitch or set(data['binaries']) != set(names)
                 or data['source'] != info['source']):
-            raise ValueError("prompt table requires a matched 65536-pitch sum8 build")
+            raise ValueError(f"{tag} table requires a matched {pitch}-pitch sum8 build")
         for n in names:
             if hashlib.sha256((wide / n / 'probe.so').read_bytes()).hexdigest() != data['binaries'][n]:
-                raise ValueError(f"invalid panel probe {n}")
+                raise ValueError(f"invalid {tag} probe {n}")
             print(f'#include "{wide / n / (n + ".h")}"', file=f)
-        print('static decltype(&launch_sum8_64_1) const panel_kernels[] = {', file=f)
+        print('static decltype(&launch_sum8_64_1) const ' + tag + '_kernels[] = {', file=f)
         for n in names:
             print('    launch_' + n + ',', file=f)
         print('};', file=f)
@@ -79,6 +81,13 @@ if [[ -n ${IX_PEER_PANEL_DIR:-} ]]; then
     panel=$(realpath "$IX_PEER_PANEL_DIR")
     flags+=(-DIX_PEER_PANEL256)
     find "$panel" -mindepth 2 -maxdepth 2 -name '*.cpp' ! -name '*.tmp.cpp' -path '*/panel8_*/*' -print0 | \
+        xargs -0 -r -P4 -n1 g++ -std=c++17 -O3 -fPIC -I"$sdk/include" -c
+fi
+if [[ -n ${IX_PEER_BULK_DIR:-} ]]; then
+    [[ ${IX_PEER_TRANSPORT:-} == prompt-pairs* && -z ${IX_PEER_PANEL_DIR:-} ]]
+    bulk=$(realpath "$IX_PEER_BULK_DIR")
+    flags+=(-DIX_PEER_BULK)
+    find "$bulk" -mindepth 2 -maxdepth 2 -name '*.cpp' ! -name '*.tmp.cpp' -path '*/bulk8_*/*' -print0 | \
         xargs -0 -r -P4 -n1 g++ -std=c++17 -O3 -fPIC -I"$sdk/include" -c
 fi
 if [[ ${IX_PEER_VOCAB:-0} == 1 ]]; then flags+=(-DIX_PEER_VOCAB); fi
@@ -124,5 +133,9 @@ fi
 if [[ -n ${IX_PEER_PANEL_DIR:-} ]]; then
     test "$(grep -Ec ' T launch_panel8_[0-9]+_[0-9]+$' symbols.txt)" = 6
     sha256sum "$panel/manifest.json" >> built.sha256
+fi
+if [[ -n ${IX_PEER_BULK_DIR:-} ]]; then
+    test "$(grep -Ec ' T launch_bulk8_[0-9]+_[0-9]+$' symbols.txt)" = 6
+    sha256sum "$bulk/manifest.json" "$here/ix_bulk.h" >> built.sha256
 fi
 cat built.sha256

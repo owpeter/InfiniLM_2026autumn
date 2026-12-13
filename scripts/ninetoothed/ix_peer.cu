@@ -2,6 +2,9 @@
 // activations here. The payloads are copied bit-for-bit to peer staging rows.
 #include "nt_ix_peer.h"
 #include "ix_column_tiles.h"
+#ifdef IX_PEER_BULK
+#include "ix_bulk.h"
+#endif
 #include <cuda_runtime.h>
 #ifdef NDEBUG
 #undef NDEBUG
@@ -31,6 +34,9 @@ constexpr int lanes = 128;
 constexpr int vocab = 18992;
 #endif
 struct alignas(128) Stage {
+#ifdef IX_PEER_BULK
+    ix_bulk::Frame bulk;
+#endif
 #ifdef IX_PEER_VOCAB
     volatile std::uint32_t scores[ranks][33 * (vocab / 2)];
 #endif
@@ -507,6 +513,80 @@ int send_scores(Mailboxes boxes, int rank, cudaStream_t s, const std::uint16_t *
 }
 #endif
 
+#ifdef IX_PEER_BULK
+static_assert(ranks == ix_bulk::ranks && ix_bulk::elements * sizeof(std::uint16_t) == sizeof(uint4));
+
+// Only bit-preserving transport lives here. The six TP8 arithmetic
+// variants below are produced by the same NineToothed sum8 as small rows.
+template<bool Gather>
+__global__ void post_panels(Mailboxes boxes, int rank, const std::uint16_t *src,
+                            unsigned shard, unsigned epoch, unsigned stripes) {
+    const unsigned other = rank ^ (blockIdx.x / stripes);
+    if constexpr (Gather) {
+        if (static_cast<int>(other) == rank) return; // already in its final stripe
+    }
+    const unsigned first = (blockIdx.x % stripes) * blockDim.x + threadIdx.x;
+    auto &peer = boxes.buffer[other][epoch & 1u].bulk;
+    const auto *input = Gather ? src : src + other * shard;
+    auto *dest = Gather ? peer.result + rank * shard : peer.parts[rank];
+    const unsigned step = stripes * blockDim.x;
+    if ((reinterpret_cast<std::uintptr_t>(input) & 15u) == 0) {
+        const auto *x = reinterpret_cast<const uint4 *>(input);
+        auto *y = reinterpret_cast<uint4 *>(dest);
+        for (unsigned k = first; k < shard / ix_bulk::elements; k += step) y[k] = x[k];
+    } else {
+        for (unsigned k = first; k < shard; k += step) dest[k] = input[k];
+    }
+    // Finish all peer writes before the next kernel publishes readiness.
+    __threadfence_system();
+}
+
+// One block per device, enqueued after all writers on this stream.
+// No block waits for an unscheduled block on its own device. Do not
+// recycle the slot until every rank has reached the following exchange.
+__global__ void panel_barrier(Mailboxes boxes, int rank, unsigned epoch, unsigned phase) {
+    const auto other = threadIdx.x;
+    if (other < ranks)
+        boxes.buffer[other][epoch & 1u].bulk.ready[phase][rank] = epoch;
+    __threadfence_system();
+    __syncthreads();
+    if (other < ranks) {
+        auto *src = &boxes.buffer[rank][epoch & 1u].bulk.ready[phase][other];
+        unsigned spins = 0;
+        while (*src != epoch) {
+            if (++spins == (1u << 27)) __builtin_trap();
+        }
+    }
+}
+
+int bulk_panels(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint16_t *x,
+                unsigned n, unsigned epoch, int variant, unsigned stripes, void *output) {
+    const unsigned shard = n / ranks;
+    auto &frame = boxes.buffer[rank][epoch & 1u].bulk;
+    post_panels<false><<<ranks * stripes, ix_bulk::lanes, 0, stream>>>(boxes, rank, x, shard, epoch, stripes);
+    auto status = cudaGetLastError();
+    if (status != cudaSuccess) return static_cast<int>(status);
+    panel_barrier<<<1, 64, 0, stream>>>(boxes, rank, epoch, 0);
+    status = cudaGetLastError();
+    if (status != cudaSuccess) return static_cast<int>(status);
+    std::uint64_t sizes[]{ranks, shard};
+    std::int64_t strides[]{ix_bulk::pitch, 1};
+    // The reduction overwrites only this rank's private output stripe.
+    // Other ranks write disjoint stripes, including during a skewed launch.
+    auto *own = frame.result + rank * shard;
+    int rc = bulk_kernels[variant](stream, {frame.parts, sizes, strides}, {own, sizes + 1, strides + 1});
+    if (rc) return rc;
+    post_panels<true><<<ranks * stripes, ix_bulk::lanes, 0, stream>>>(boxes, rank, own, shard, epoch, stripes);
+    status = cudaGetLastError();
+    if (status != cudaSuccess) return static_cast<int>(status);
+    panel_barrier<<<1, 64, 0, stream>>>(boxes, rank, epoch, 1);
+    status = cudaGetLastError();
+    if (status != cudaSuccess) return static_cast<int>(status);
+    return static_cast<int>(cudaMemcpyAsync(output, frame.result, n * sizeof(std::uint16_t),
+                                             cudaMemcpyDeviceToDevice, stream));
+}
+#endif
+
 void dispose(Group *g) {
     if (!g) return;
     int prev = -1;
@@ -577,6 +657,9 @@ extern "C" void ix_peer_release(void *group) {
 extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t count,
                            const void *src, void *dst, int variant, int stripes) {
     bool supported = count <= capacity;
+#ifdef IX_PEER_BULK
+    supported = supported || ix_bulk::eligible(count);
+#endif
 #ifdef IX_PEER_PROMPT_BURST
     supported = supported || prompt_pairs::eligible(count);
 #endif
@@ -592,6 +675,10 @@ extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t co
     auto s = static_cast<cudaStream_t>(stream);
     auto *x = static_cast<const std::uint16_t *>(src);
     auto *base = &g->boxes.buffer[rank][epoch & 1u].data[0][0];
+#ifdef IX_PEER_BULK
+    if (ix_bulk::eligible(count))
+        return bulk_panels(g->boxes, rank, s, x, static_cast<unsigned>(count), epoch, variant, stripes, dst);
+#endif
     std::int64_t strides[]{capacity, 1}, flat[]{1};
 #ifdef IX_PEER_PROMPT_BURST
     if (count > capacity) {
