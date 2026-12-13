@@ -96,6 +96,8 @@ def main():
                    help="Verified split, scan, RMSNorm and wider expert logs. No paths links a fallback table.")
     p.add_argument("--head-profile", type=Path, nargs=3, metavar=("LOG", "DEPLOYMENT", "DRIVER"),
                    help="verified one-row temporal/recurrent profile, reference directory and native harness")
+    p.add_argument("--stream-profile", type=Path, nargs=3, metavar=("LOG", "DEPLOYMENT", "DRIVER"),
+                   help="verified fused one-row projection, old provider and native timing harness")
     p.add_argument("--input-packet", action="store_true", help="link packed signed input expansion")
     p.add_argument("--packed32", action="store_true", help="extend the private TP8 bridge to 17..32 requests")
     p.add_argument("--jobs", type=int, default=4)
@@ -162,6 +164,12 @@ def main():
         if not tuned or not heads or variants["delta"] != "128_1":
             raise ValueError("sharing requires the original measured convolution and recurrence")
         head_pair = checked_heads(*args.head_profile, available, tuned)
+    stream = None
+    if args.stream_profile:
+        from biv150_single import checked_stream
+        if not args.row_profile or variants["delta"] != "128_1":
+            raise ValueError("stream requires the measured static row and separate DeltaNet provider")
+        stream = checked_stream(*args.stream_profile, available, small)
     sources = []
     with (out / "ix5_bindings.h").open("x") as header:
         for kind, settings in variants.items():
@@ -227,6 +235,14 @@ def main():
                 print(f'#include "{d / (name + ".h")}"', file=header)
                 print(f"constexpr auto ix5_{kind} = launch_{name};", file=header)
             print("#define INFINILM_IX_SHARED_HEADS_LINKED 1", file=header)
+        if stream:
+            d, sha = available[stream]
+            if digest(d / "probe.so") != sha:
+                raise ValueError("changed stream projection")
+            sources.extend(sorted(f for f in d.glob("*.cpp") if not f.name.endswith(".tmp.cpp")))
+            print(f'#include "{d / (stream + ".h")}"', file=header)
+            print(f"constexpr auto ix5_statev = launch_{stream};", file=header)
+            print("#define INFINILM_IX_STREAM_LINKED 1", file=header)
         if args.input_packet:
             name = "ix5_expandids_256_1"
             d, sha = available[name]
@@ -267,6 +283,9 @@ def main():
     if head_pair:
         manifest["head_pair"] = head_pair
         manifest["head_profile"] = digest(args.head_profile[0])
+    if stream:
+        manifest["stream"] = stream
+        manifest["stream_profile"] = digest(args.stream_profile[0])
     if args.input_packet:
         manifest["input_packet"] = "ix5_expandids_256_1"
     if args.packed32:

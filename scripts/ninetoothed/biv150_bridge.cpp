@@ -197,6 +197,19 @@ extern "C" int ix_vocab(void *stream, Count n, const void *gathered, void *logit
     return ix5_vocab(stream, view(gathered, 8, n, 18992), view(logits, n, 8, 18992));
 }
 
+#ifdef INFINILM_IX_STREAM_LINKED
+extern "C" int ix_stream(void *stream, Count rows,
+                         const void *x, const void *matrix, const void *taps, void *state,
+                         const void *in, const void *out, const void *logs, const void *bias,
+                         void *g, void *beta, void *packed) {
+    if (!rows || !x || !matrix || !taps || !state || !in || !out || !logs || !bias
+        || !g || !beta || !packed || g == beta || x == packed || state == packed) return -1;
+    return ix5_statev(stream, view(x, 2048), view(matrix, 1544, 2048), view(taps, 1024, 4),
+                      view(state, rows, 1024, 3), view(in, 1), view(out, 1),
+                      view(logs, 4), view(bias, 4), view(g, 4), view(beta, 4), view(packed, 1544));
+}
+#endif
+
 extern "C" int ix_delta(void *stream, Count n, Count rows,
                        const void *packed, const void *weight, void *state,
                        const void *cu, const void *in, const void *out,

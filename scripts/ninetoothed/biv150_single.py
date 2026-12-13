@@ -19,9 +19,9 @@ def read(path):
     return rows
 
 
-def timing(row):
+def timing(row, rounds=9):
     samples = row["samples"]
-    if (len(samples) != 9 or any(len(pair) != 2 or not all(math.isfinite(v) and v > 0 for v in pair)
+    if (len(samples) != rounds or any(len(pair) != 2 or not all(math.isfinite(v) and v > 0 for v in pair)
                                  for pair in samples)):
         raise ValueError("invalid timing samples")
     for i, key in enumerate(("device", "host")):
@@ -191,3 +191,63 @@ def checked_heads(log, reference, driver, available, tuned):
     if len(manifests) != 1:
         raise ValueError("expected paired head kernels from one build")
     return head_statistics(read(log), previous=current["library"], probes=manifests.pop(), driver=sha(driver))
+
+
+def stream_projection(rows, *, deployed, previous, probes, driver):
+    """Require exact recurrent state, both scalar gates and independently timed hot/cold gains."""
+    if len(rows) != 37:
+        raise ValueError("expected 32 state checks, three timings and two receipts")
+    first, last = rows[0], rows[-1]
+    identity = dict(deployed=deployed, previous=previous, probes=probes, driver=driver)
+    if (not last.get("complete") or last.get("checked") != 32 or last.get("single_warp") is not True
+            or not driver or deployed != "ix5_row1544_11024_1"
+            or any(item.get(k) != v for k, v in identity.items() for item in (first, last))):
+        raise ValueError("stream profile differs from the deployed one-row projection")
+    kernels = set(first["kernels"])
+    allowed = {f"ix5_statev_{m * 10000 + k}_1" for m in (1, 2, 4) for k in (512, 1024, 2048)}
+    if not kernels or not kernels <= allowed or len(kernels) != len(first["kernels"]):
+        raise ValueError("unknown or nonlocal history update")
+    all_names = kernels | {"previous"}
+    valid = all_names.copy()
+    for i, item in enumerate(rows[1:33]):
+        same = bool(i % 2)
+        checks = item["checked"]
+        if (item["seed"] != i // 2 or item["inplace"] is not same or set(checks) != all_names
+                or item["repetitions"] != (12 if same else 1)):
+            raise ValueError("missing state alias or repeated history check")
+        for name, result in checks.items():
+            if result["exact_projection"] is not True or result["exact_bits"] is not True:
+                valid.discard(name)
+            elif result["max_abs"] != [0.] * 5:
+                raise ValueError("inconsistent bitwise history report")
+    if "previous" not in valid or len(valid) < 2:
+        raise ValueError("no exact stream candidate")
+    cases = [(1, True), (16, False), (16, True)]
+    rates = {k: float("inf") for k in valid}
+    for case, item in zip(cases, rows[33:36]):
+        times = item["results"]
+        if (item["copies"], item["inplace"]) != case or set(times) != valid:
+            raise ValueError("different streamed benchmark")
+        for key, t in times.items():
+            timing(t, rounds=13)
+            for clock in ("device", "host"):
+                rates[key] = min(rates[key], times["previous"][clock] / t[clock])
+    key = last.get("selected")
+    if (last["worst"] != rates or key not in kernels or key not in valid
+            or rates[key] != max(rates.values()) or rates[key] < 1.04):
+        raise ValueError("no measured improvement on the static stream")
+    return key
+
+
+def checked_stream(log, reference, driver, available, small):
+    provider = (reference / "libinfinilm_nt_biv150.so").resolve(strict=True)
+    current = json.loads(provider.with_name("link.json").read_text())
+    if (small != current["small"] or current["library"] != sha(provider)
+            or current["tiles"]["delta"] != "128_1"):
+        raise ValueError("static projection reference changed")
+    rows = read(log)
+    manifests = {sha(available[k][0].parent / "manifest.json") for k in rows[0]["kernels"]}
+    if len(manifests) != 1:
+        raise ValueError("mixed stream kernels")
+    return stream_projection(rows, deployed=small["dense_1_1544_2048"], previous=current["library"],
+                             probes=manifests.pop(), driver=sha(driver))

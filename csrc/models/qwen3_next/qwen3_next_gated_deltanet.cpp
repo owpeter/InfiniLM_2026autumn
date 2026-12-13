@@ -2,7 +2,7 @@
 #include "nt_ix_final_norm.hpp"
 #ifdef INFINILM_NT_IX_TUNED
 #include "nt_ix_tuned.h"
-#if defined(INFINILM_NT_IX_BLOCK) || defined(INFINILM_NT_IX_STEP)
+#if defined(INFINILM_NT_IX_BLOCK) || defined(INFINILM_NT_IX_STEP) || defined(INFINILM_NT_IX_STREAM)
 #include <cstdio>
 #include <mutex>
 #endif
@@ -388,68 +388,94 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             && valid(cu, DataType::kInt32, requests + 1)
             && valid(first, DataType::kInt32, requests) && valid(last, DataType::kInt32, requests)
             && valid(a_log, DataType::kBFloat16, 4) && valid(bias, DataType::kBFloat16, 4)) {
-            auto packed = layers::linear::dense_projection(runtime, hidden_states, packed_decode_weight_, std::nullopt);
-            IX_PHASE_MARK("delta_projection");
-#if defined(INFINILM_NT_IX_SHARED_HEADS) && defined(INFINILM_NT_IX_STEP) && defined(INFINILM_NT_IX_HEADS)
-            static const bool share_heads = [] {
-                const char *v = std::getenv("INFINILM_IX_SHARED_HEADS");
+#ifdef INFINILM_NT_IX_STREAM
+            static const bool use_stream = [] {
+                const char *v = std::getenv("INFINILM_IX_FUSED_GEMV");
                 return v && v[0] == '1' && v[1] == '\0';
             }();
-            if (share_heads && is_decode && seq_len == 1 && requests == 1
-                && device_.type() == Device::Type::kIluvatar && local_num_key_heads_ == 2
-                && local_num_value_heads_ == 4 && key_head_dim_ == 128 && value_head_dim_ == 128
-                && runtime.graphCaptureState() == infinilm::execution::graph::GraphManager::CaptureState::kInactive
-                && valid(packed, DataType::kBFloat16, 1544) && norm_->eps() > 0
-                && valid(norm_->weight(), DataType::kBFloat16, 128)) {
-                auto pool = forward_context.ssm_state_vec[layer_idx_];
-                if (pool && pool->ndim() == 4 && pool->size(0) && pool->size(1) == 4
-                    && pool->size(2) == 128 && pool->size(3) == 128
-                    && valid(pool, DataType::kBFloat16, pool->size(0) * 65536)) {
-                    auto scratch = Tensor::empty(runtime, {ix::head_scratch_floats}, DataType::kFloat32);
-                    auto gated = Tensor::empty(runtime, {1, 1, 512}, DataType::kBFloat16);
-                    const int rc = ix_head_step(runtime.stream(), state->size(0), pool->size(0),
-                        static_cast<float>(norm_->eps()), packed->data(), weight->data(), state->data(),
-                        cu->data(), first->data(), last->data(), a_log->data(), bias->data(), pool->data(),
-                        norm_->weight()->data(), scratch->data(), gated->data());
-                    if (rc) throw std::runtime_error("shared DeltaNet head statistics: " + std::to_string(rc));
-                    static std::once_flag reported;
-                    std::call_once(reported, [] { std::fprintf(stderr, "[ix-shared-heads] active 1\n"); });
-                    INFINILM_TRACE_OP(NineToothedDeltaSharedHeads, gated);
-                    IX_PHASE_MARK("recurrence");
-#ifdef INFINILM_NT_IX_PEER_NORM
-                    if (adjacent) return adjacent->project(runtime, *out_proj_, gated);
-#endif
-                    return out_proj_->forward(runtime, gated);
-                }
-            }
-#endif
-            conv_qkv = Tensor::empty(runtime, {1, seq_len, 1024}, DataType::kBFloat16);
-            z = Tensor::empty(runtime, {1, seq_len, 512}, DataType::kBFloat16);
-#ifdef INFINILM_NT_IX_PROMPT_DELTA
-            if (packed_prompt) {
-                packed_g = Tensor::empty(runtime, {1, seq_len, 4}, DataType::kFloat32);
-                packed_beta = Tensor::empty(runtime, {1, seq_len, 4}, DataType::kFloat32);
-                const int rc = ix_prompt_delta(runtime.stream(), requests, seq_len, state->size(0),
-                    packed->data(), weight->data(), state->data(), cu->data(), first->data(), last->data(),
-                    a_log->data(), bias->data(), conv_qkv->data(), packed_g->data(), packed_beta->data(), z->data());
-                if (rc) throw std::runtime_error("TP8 packed prompt convolution: " + std::to_string(rc));
+            if (use_stream && is_decode && seq_len == 1 && requests == 1 && hidden_states->numel() == 2048
+                && runtime.graphCaptureState() == infinilm::execution::graph::GraphManager::CaptureState::kInactive) {
+                // The one-row layout stores QKV, Z and the two four-head projections.
+                // Views keep the same allocation alive through the recurrent consumer.
+                auto packed = Tensor::empty(runtime, {1544}, DataType::kBFloat16);
+                packed_g = Tensor::empty(runtime, {1, 1, 4}, DataType::kFloat32);
+                packed_beta = Tensor::empty(runtime, {1, 1, 4}, DataType::kFloat32);
+                conv_qkv = packed->narrow({{0, 0, 1024}})->as_strided({1, 1, 1024}, {1024, 1024, 1});
+                z = packed->narrow({{0, 1024, 512}})->as_strided({1, 1, 512}, {512, 512, 1});
+                const int rc = ix_stream(runtime.stream(), state->size(0), hidden_states->data(),
+                    packed_decode_weight_->data(), weight->data(), state->data(), first->data(), last->data(),
+                    a_log->data(), bias->data(), packed_g->data(), packed_beta->data(), packed->data());
+                if (rc) throw std::runtime_error("TP8 streamed DeltaNet projection: " + std::to_string(rc));
                 static std::once_flag reported;
-                std::call_once(reported, [=] {
-                    std::fprintf(stderr, "[ix-projection] active %zu rows, %zu tokens\n", size_t(requests), seq_len);
-                });
-                INFINILM_TRACE_OP(NineToothedPackedPromptGate, conv_qkv);
-                IX_PHASE_MARK("convolution");
+                std::call_once(reported, [] { std::fprintf(stderr, "[ix-stream] active 1544x2048\n"); });
+                INFINILM_TRACE_OP(NineToothedStreamDelta, conv_qkv);
+                IX_PHASE_MARK("delta_projection");
             } else
 #endif
             {
-                packed_g = Tensor::empty(runtime, {seq_len, 1, 4}, DataType::kFloat32);
-                packed_beta = Tensor::empty(runtime, {seq_len, 1, 4}, DataType::kFloat32);
-                const int rc = ix_delta(runtime.stream(), seq_len, state->size(0), packed->data(), weight->data(),
-                    state->data(), cu->data(), first->data(), last->data(), a_log->data(), bias->data(),
-                    conv_qkv->data(), packed_g->data(), packed_beta->data(), z->data());
-                if (rc) throw std::runtime_error("TP8 DeltaNet convolution and gating: " + std::to_string(rc));
-                INFINILM_TRACE_OP(NineToothedPackedDeltaGate, conv_qkv);
-                IX_PHASE_MARK("convolution");
+                auto packed = layers::linear::dense_projection(runtime, hidden_states, packed_decode_weight_, std::nullopt);
+                IX_PHASE_MARK("delta_projection");
+#if defined(INFINILM_NT_IX_SHARED_HEADS) && defined(INFINILM_NT_IX_STEP) && defined(INFINILM_NT_IX_HEADS)
+                static const bool share_heads = [] {
+                    const char *v = std::getenv("INFINILM_IX_SHARED_HEADS");
+                    return v && v[0] == '1' && v[1] == '\0';
+                }();
+                if (share_heads && is_decode && seq_len == 1 && requests == 1
+                    && device_.type() == Device::Type::kIluvatar && local_num_key_heads_ == 2
+                    && local_num_value_heads_ == 4 && key_head_dim_ == 128 && value_head_dim_ == 128
+                    && runtime.graphCaptureState() == infinilm::execution::graph::GraphManager::CaptureState::kInactive
+                    && valid(packed, DataType::kBFloat16, 1544) && norm_->eps() > 0
+                    && valid(norm_->weight(), DataType::kBFloat16, 128)) {
+                    auto pool = forward_context.ssm_state_vec[layer_idx_];
+                    if (pool && pool->ndim() == 4 && pool->size(0) && pool->size(1) == 4
+                        && pool->size(2) == 128 && pool->size(3) == 128
+                        && valid(pool, DataType::kBFloat16, pool->size(0) * 65536)) {
+                        auto scratch = Tensor::empty(runtime, {ix::head_scratch_floats}, DataType::kFloat32);
+                        auto gated = Tensor::empty(runtime, {1, 1, 512}, DataType::kBFloat16);
+                        const int rc = ix_head_step(runtime.stream(), state->size(0), pool->size(0),
+                            static_cast<float>(norm_->eps()), packed->data(), weight->data(), state->data(),
+                            cu->data(), first->data(), last->data(), a_log->data(), bias->data(), pool->data(),
+                            norm_->weight()->data(), scratch->data(), gated->data());
+                        if (rc) throw std::runtime_error("shared DeltaNet head statistics: " + std::to_string(rc));
+                        static std::once_flag reported;
+                        std::call_once(reported, [] { std::fprintf(stderr, "[ix-shared-heads] active 1\n"); });
+                        INFINILM_TRACE_OP(NineToothedDeltaSharedHeads, gated);
+                        IX_PHASE_MARK("recurrence");
+#ifdef INFINILM_NT_IX_PEER_NORM
+                        if (adjacent) return adjacent->project(runtime, *out_proj_, gated);
+#endif
+                        return out_proj_->forward(runtime, gated);
+                    }
+                }
+#endif
+                conv_qkv = Tensor::empty(runtime, {1, seq_len, 1024}, DataType::kBFloat16);
+                z = Tensor::empty(runtime, {1, seq_len, 512}, DataType::kBFloat16);
+#ifdef INFINILM_NT_IX_PROMPT_DELTA
+                if (packed_prompt) {
+                    packed_g = Tensor::empty(runtime, {1, seq_len, 4}, DataType::kFloat32);
+                    packed_beta = Tensor::empty(runtime, {1, seq_len, 4}, DataType::kFloat32);
+                    const int rc = ix_prompt_delta(runtime.stream(), requests, seq_len, state->size(0),
+                        packed->data(), weight->data(), state->data(), cu->data(), first->data(), last->data(),
+                        a_log->data(), bias->data(), conv_qkv->data(), packed_g->data(), packed_beta->data(), z->data());
+                    if (rc) throw std::runtime_error("TP8 packed prompt convolution: " + std::to_string(rc));
+                    static std::once_flag reported;
+                    std::call_once(reported, [=] {
+                        std::fprintf(stderr, "[ix-projection] active %zu rows, %zu tokens\n", size_t(requests), seq_len);
+                    });
+                    INFINILM_TRACE_OP(NineToothedPackedPromptGate, conv_qkv);
+                    IX_PHASE_MARK("convolution");
+                } else
+#endif
+                {
+                    packed_g = Tensor::empty(runtime, {seq_len, 1, 4}, DataType::kFloat32);
+                    packed_beta = Tensor::empty(runtime, {seq_len, 1, 4}, DataType::kFloat32);
+                    const int rc = ix_delta(runtime.stream(), seq_len, state->size(0), packed->data(), weight->data(),
+                        state->data(), cu->data(), first->data(), last->data(), a_log->data(), bias->data(),
+                        conv_qkv->data(), packed_g->data(), packed_beta->data(), z->data());
+                    if (rc) throw std::runtime_error("TP8 DeltaNet convolution and gating: " + std::to_string(rc));
+                    INFINILM_TRACE_OP(NineToothedPackedDeltaGate, conv_qkv);
+                    IX_PHASE_MARK("convolution");
+                }
             }
         }
     }

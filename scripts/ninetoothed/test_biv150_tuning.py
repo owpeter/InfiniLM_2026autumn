@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from biv150_tuning import emit_tuning, read_profiles, sha
-from biv150_single import SHAPES, projections, routed, head_statistics
+from biv150_single import SHAPES, projections, routed, head_statistics, stream_projection
 from biv150_intervals import interval_lengths, select_intervals
 from biv150_prompts import projection_samples, verified_prompts
 
@@ -44,6 +44,39 @@ class Tuning(unittest.TestCase):
             edit(rows)
             with self.assertRaises(ValueError):
                 head_statistics(rows, **rows[0])
+
+    def test_stream_needs_exact_history_and_three_speedups(self):
+        key = "ix5_statev_11024_1"
+        identity = dict(deployed="ix5_row1544_11024_1", previous="ref", probes="kernels", driver="bench")
+
+        def fixture():
+            def t(v):
+                return dict(device=v, host=v, samples=[[v, v] for _ in range(13)])
+
+            def checks():
+                return {name: dict(exact_projection=True, exact_bits=True, max_abs=[0.] * 5)
+                        for name in (key, "previous")}
+
+            rows = [dict(kernels=[key], **identity)]
+            rows.extend(dict(seed=i, inplace=alias, repetitions=12 if alias else 1, checked=checks())
+                        for i in range(16) for alias in (False, True))
+            rows.extend(dict(copies=n, inplace=alias, results={"previous": t(10), key: t(8)})
+                        for n, alias in ((1, True), (16, False), (16, True)))
+            rows.append(dict(checked=32, selected=key, worst={"previous": 1., key: 1.25},
+                             single_warp=True, complete=True, **identity))
+            return rows
+
+        self.assertEqual(stream_projection(fixture(), **identity), key)
+        for change in [lambda r: r[2].update(repetitions=1),
+                       lambda r: r[1]["checked"][key].update(exact_bits=False),
+                       lambda r: r[3]["checked"][key].update(max_abs=[0, 0, 0, .01, 0]),
+                       lambda r: r[34]["results"][key].update(device=4.),
+                       lambda r: r[-1].update(driver="other"),
+                       lambda r: r[-1].update(single_warp=False)]:
+            rows = fixture()
+            change(rows)
+            with self.assertRaises(ValueError):
+                stream_projection(rows, **identity)
 
     def setUp(self):
         tmp = TemporaryDirectory()

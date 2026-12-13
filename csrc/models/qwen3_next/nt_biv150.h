@@ -61,3 +61,7 @@ extern "C" int ix_head_step(void *stream, std::uint64_t rows, std::uint64_t slot
                             const void *packed, const void *taps, void *history, const void *cu,
                             const void *first, const void *last, const void *logs, const void *bias,
                             void *state, const void *weight, void *scratch, void *out);
+extern "C" int ix_stream(void *stream, std::uint64_t rows,
+                         const void *x, const void *matrix, const void *taps, void *state,
+                         const void *in, const void *out, const void *logs, const void *bias,
+                         void *g, void *beta, void *packed);

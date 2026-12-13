@@ -175,6 +175,9 @@ target("_infinilm")
                     if os.getenv("INFINILM_NT_IX_SHARED_HEADS") == "1" then
                         add_defines("INFINILM_NT_IX_SHARED_HEADS")
                     end
+                    if os.getenv("INFINILM_NT_IX_STREAM") == "1" then
+                        add_defines("INFINILM_NT_IX_STREAM")
+                    end
                     if os.getenv("INFINILM_NT_IX_STEP") == "1" then
                         add_defines("INFINILM_NT_IX_STEP")
                     end
