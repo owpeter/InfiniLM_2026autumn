@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Link CoreX stream publication and the six generated NineToothed trees.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+aot=$(realpath "${1:?AOT directory}")
+out=${2:?new output directory}
+mkdir "$out"
+out=$(realpath "$out")
+sdk=${COREX_HOME:-/usr/local/corex}
+inc="$here/../../csrc/engine/distributed"
+cd "$out"
+python -B - "$aot" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+info = json.loads((root / 'manifest.json').read_text())
+variants = ['sum8_' + tile for tile in ('64_1', '128_1', '256_1', '512_1', '512_2', '1024_2')]
+assert not info['lower_only'] and set(variants) == set(info['binaries'])
+with open('peer_tiles.inc', 'x') as f:
+    for n in variants:
+        assert hashlib.sha256((root / n / 'probe.so').read_bytes()).hexdigest() == info['binaries'][n]
+        print(f'#include "{root / n / (n + ".h")}"', file=f)
+    print('static decltype(&launch_sum8_64_1) const kernels[] = {', file=f)
+    for n in variants:
+        print('    launch_' + n + ',', file=f)
+    print('};', file=f)
+PY
+"$sdk/bin/nvcc" -std=c++17 -O3 -Xcompiler -fPIC -I"$out" -I"$inc" -I"$sdk/include" \
+    -c "$here/ix_peer.cu" -o peer.o
+find "$aot" -mindepth 2 -maxdepth 2 -name '*.cpp' ! -name '*.tmp.cpp' -path '*/sum8_*/*' -print0 | \
+    xargs -0 -r -P4 -n1 g++ -std=c++17 -O3 -fPIC -I"$sdk/include" -c
+g++ -shared -fPIC -Wl,-z,defs -Wl,-soname,libinfinilm_nt_peer.so *.o -L"$sdk/lib64" \
+    -l:libcuda.so.1 -lcudart -o libinfinilm_nt_peer.so
+sha256sum "$aot/manifest.json" "$here/ix_peer.cu" "$inc/nt_ix_peer.h" libinfinilm_nt_peer.so > built.sha256
+cat built.sha256

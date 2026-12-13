@@ -1,0 +1,170 @@
+// CoreX stream transport for the NineToothed sum8 AOT. No arithmetic on
+// activations here. The payloads are copied bit-for-bit to peer staging rows.
+#include "nt_ix_peer.h"
+#include <cuda_runtime.h>
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <new>
+#include "peer_tiles.inc"
+
+namespace {
+constexpr int ranks = 8;
+constexpr int capacity = 16 * 2048;
+constexpr int max_stripes = 8;
+constexpr int lanes = 128;
+constexpr int vectors = capacity / 8;
+
+struct alignas(128) Signal {
+    volatile unsigned int ready;
+};
+
+struct alignas(128) Stage {
+    uint4 data[ranks][vectors];
+    Signal signals[ranks][max_stripes];
+};
+
+struct Mailboxes {
+    Stage *buffer[ranks];
+};
+
+struct alignas(64) Rank {
+    unsigned int sequence = 0;
+};
+
+struct Group {
+    Mailboxes boxes{};
+    Rank state[ranks]{};
+    int device[ranks]{};
+    bool enabled[ranks][ranks]{};
+};
+
+// Each block is paired with its counterpart by XOR. A block only ever
+// waits for the peer it has just published to. Both ranks publish first.
+// We use two alternating slots: a writer cannot publish round i+2 until
+// every rank has published i+1, after its reduction of i has finished.
+template<int Stripes>
+__global__ void publish(Mailboxes peers, int rank, const uint4 *input, int nvec, unsigned int seq) {
+    const int stripe = static_cast<int>(blockIdx.x) % Stripes;
+    const int other = rank ^ (static_cast<int>(blockIdx.x) / Stripes);
+    const unsigned int bank = seq & 1u;
+    auto &dest = peers.buffer[other][bank];
+    auto &local = peers.buffer[rank][bank];
+    for (int i = stripe * lanes + static_cast<int>(threadIdx.x); i < nvec; i += Stripes * lanes)
+        dest.data[rank][i] = input[i];
+    if (other == rank) return;
+    // Every participating writer drains its remote stores before the block
+    // leader sends the ready word. Only local memory is polled.
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        dest.signals[rank][stripe].ready = seq;
+        const auto start = clock64();
+        unsigned int loops = 0;
+        while (local.signals[other][stripe].ready != seq) {
+            // A missing peer is an error. Never produce a partial answer.
+            if ((++loops & 65535u) == 0 && clock64() - start > 30000000000ull) {
+                assert(false && "BI-V150 peer rendezvous timed out");
+                return;
+            }
+        }
+    }
+}
+
+void dispose(Group *g) {
+    if (!g) return;
+    int prev = -1;
+    cudaGetDevice(&prev);
+    // The caller has quiesced all streams. Preserve pre-existing peer links
+    // (in particular those enabled by IXCCL itself).
+    for (int i = 0; i < ranks; ++i) {
+        if (cudaSetDevice(g->device[i]) != cudaSuccess) continue;
+        for (int j = 0; j < ranks; ++j)
+            if (g->enabled[i][j]) cudaDeviceDisablePeerAccess(g->device[j]);
+        if (g->boxes.buffer[i]) cudaFree(g->boxes.buffer[i]);
+    }
+    if (prev >= 0) cudaSetDevice(prev);
+    delete g;
+}
+} // namespace
+
+extern "C" int ix_peer_create(const int *devices, void **group) {
+    if (!devices || !group) return -1;
+    *group = nullptr;
+    int prev, n = 0;
+    if (cudaGetDevice(&prev) != cudaSuccess || cudaGetDeviceCount(&n) != cudaSuccess) return -2;
+    for (int i = 0; i < ranks; ++i) {
+        if (devices[i] < 0 || devices[i] >= n) return -3;
+        for (int j = 0; j < i; ++j) if (devices[i] == devices[j]) return -4;
+    }
+    auto *g = new (std::nothrow) Group{};
+    if (!g) return -5;
+    for (int i = 0; i < ranks; ++i) g->device[i] = devices[i];
+    auto fail = [&](cudaError_t err) {
+        dispose(g);
+        cudaSetDevice(prev);
+        cudaGetLastError();
+        return static_cast<int>(err);
+    };
+    for (int i = 0; i < ranks; ++i) {
+        auto err = cudaSetDevice(devices[i]);
+        if (err != cudaSuccess) return fail(err);
+        for (int j = 0; j < ranks; ++j) {
+            if (i == j) continue;
+            int supported = 0;
+            err = cudaDeviceCanAccessPeer(&supported, devices[i], devices[j]);
+            if (err != cudaSuccess || !supported)
+                return fail(err == cudaSuccess ? cudaErrorInvalidDevice : err);
+            err = cudaDeviceEnablePeerAccess(devices[j], 0);
+            if (err == cudaSuccess) g->enabled[i][j] = true;
+            else if (err == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+            else return fail(err);
+        }
+        void *p = nullptr;
+        err = cudaMalloc(&p, 2 * sizeof(Stage));
+        if (err != cudaSuccess) return fail(err);
+        g->boxes.buffer[i] = static_cast<Stage *>(p);
+        err = cudaMemset(p, 0, 2 * sizeof(Stage));
+        if (err != cudaSuccess) return fail(err);
+        err = cudaDeviceSynchronize();
+        if (err != cudaSuccess) return fail(err);
+    }
+    if (cudaSetDevice(prev) != cudaSuccess) return fail(cudaErrorInvalidDevice);
+    *group = g;
+    return 0;
+}
+
+extern "C" void ix_peer_release(void *group) {
+    dispose(static_cast<Group *>(group));
+}
+
+extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t count,
+                           const void *src, void *dst, int variant, int stripes) {
+    if (!group || rank < 0 || rank >= ranks || !count || count > capacity || count % 8
+        || !src || !dst || (reinterpret_cast<std::uintptr_t>(src) & 15)
+        || variant < 0 || variant >= static_cast<int>(sizeof(kernels)/sizeof(kernels[0]))
+        || (stripes != 1 && stripes != 2 && stripes != 4 && stripes != 8)) return -1;
+    auto *g = static_cast<Group *>(group);
+    auto &counter = g->state[rank].sequence;
+    // Guard wraparound even if stripe counts change over the group lifetime.
+    if (counter == ~0u) return -2;
+    const unsigned int epoch = ++counter;
+    auto s = static_cast<cudaStream_t>(stream);
+    auto *x = static_cast<const uint4 *>(src);
+    const int nv = static_cast<int>(count / 8);
+    switch (stripes) {
+        case 1: publish<1><<<ranks, lanes, 0, s>>>(g->boxes, rank, x, nv, epoch); break;
+        case 2: publish<2><<<ranks * 2, lanes, 0, s>>>(g->boxes, rank, x, nv, epoch); break;
+        case 4: publish<4><<<ranks * 4, lanes, 0, s>>>(g->boxes, rank, x, nv, epoch); break;
+        default: publish<8><<<ranks * 8, lanes, 0, s>>>(g->boxes, rank, x, nv, epoch); break;
+    }
+    const auto err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+    auto *base = &g->boxes.buffer[rank][epoch & 1u].data[0][0];
+    std::uint64_t shape[]{8, count}, output[]{count};
+    std::int64_t strides[]{capacity, 1}, flat[]{1};
+    return kernels[variant](stream, {base, shape, strides}, {dst, output, flat});
+}
