@@ -176,13 +176,16 @@ PeerPlan peerPlan(const char *key) {
     return {s[0] - '0', s[2] - '0'};
 }
 
+constexpr int maxPeerRows = 128;
+using RowPlans = std::array<PeerPlan, maxPeerRows + 1>;
+
 struct PeerState {
     std::shared_mutex mutex;
     void *context = nullptr;
     std::array<infinicclComm_t, 8> comm{};
     std::array<int, 8> device{};
     PeerPlan single, batch;
-    std::array<PeerPlan, 16> partial{};
+    RowPlans partial{};
 };
 
 PeerState &peerState() {
@@ -194,9 +197,10 @@ void registerPeers(const std::vector<int> &devices, const std::vector<infinicclC
     if (devices.size() != 8 || comms.size() != 8) return;
     auto single = peerPlan("INFINILM_IX_SUM1");
     auto batch = peerPlan("INFINILM_IX_SUM16");
-    std::array<PeerPlan, 16> partial{};
+    RowPlans partial{};
     bool additional = false;
-    for (int rows = 2; rows < 16; ++rows) {
+    for (int rows = 2; rows <= maxPeerRows; ++rows) {
+        if (rows == 16) continue;
         const auto key = "INFINILM_IX_SUM" + std::to_string(rows);
         partial[rows] = peerPlan(key.c_str());
         additional |= partial[rows].variant >= 0;
@@ -302,7 +306,7 @@ bool submitScores(Runtime &runtime, Tensor output, const Tensor &input, infinicc
 
 bool submitPeers(Runtime &runtime, Tensor output, const Tensor &input, infinicclComm_t communicator) {
     const auto count = input->numel();
-    if (count < 2048 || count > 32768 || count % 2048 != 0 || input->ndim() < 2
+    if (count < 2048 || count > maxPeerRows * 2048 || count % 2048 != 0 || input->ndim() < 2
         || input->size(input->ndim() - 1) != 2048 || runtime.isGraphRecording()
         || runtime.graphCaptureState() != infinilm::execution::graph::GraphManager::CaptureState::kInactive)
         return false;
@@ -323,6 +327,13 @@ bool submitPeers(Runtime &runtime, Tensor output, const Tensor &input, infiniccl
                       std::_Exit(86); // Like native CCL, never retry a partially submitted operation.
                   return infinicclSuccess;
               });
+    if (rows > 16) {
+        static std::once_flag reported;
+        std::call_once(reported, [=] {
+            std::fprintf(stderr, "[ix-peer-prompt] active %zu rows, %dx%d\n",
+                         static_cast<size_t>(rows), plan.variant, plan.stripes);
+        });
+    }
     return true;
 }
 #endif
@@ -527,6 +538,16 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
     requireSubmissionPolicy(runtime);
     const auto dtype = cclDataType(input->dtype());
     const auto count = input->numel();
+    // Measured row counts take precedence over the feature-major fallback.
+    // A missing plan never submits a partial collective.
+#ifdef INFINILM_NT_IX_PEER
+    if (runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
+        && dtype == infinicclBFloat16 && op == infinicclSum
+        && submitPeers(runtime, output, input, communicator)) {
+        INFINILM_TRACE_OP(NineToothedPeerSum, output);
+        return;
+    }
+#endif
 #ifdef INFINILM_NT_IX_SMALL
     // Keep 64 adjacent features of every prompt row in one CCL partition.
     // Each logical (token, feature) still participates in its own TP reduction.
@@ -586,14 +607,6 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
         static std::once_flag reported;
         std::call_once(reported, [] { std::fprintf(stderr, "[ix-ordered] active f64\n"); });
         INFINILM_TRACE_OP(NineToothedOrderedSum, output);
-        return;
-    }
-#endif
-#ifdef INFINILM_NT_IX_PEER
-    if (runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
-        && dtype == infinicclBFloat16 && op == infinicclSum
-        && submitPeers(runtime, output, input, communicator)) {
-        INFINILM_TRACE_OP(NineToothedPeerSum, output);
         return;
     }
 #endif
