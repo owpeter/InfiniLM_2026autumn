@@ -10,7 +10,7 @@ constexpr unsigned width = 2048;
 constexpr unsigned limit = 4096;
 constexpr unsigned pitch = width / ranks * limit;
 constexpr unsigned lanes = 256;
-constexpr unsigned elements = 8; // one 128-bit transaction
+constexpr unsigned elements = 2; // a self-contained bit-preserving pair
 static_assert((width / ranks) % elements == 0);
 
 constexpr bool eligible(std::uint64_t count) {
@@ -19,8 +19,8 @@ constexpr bool eligible(std::uint64_t count) {
 
 struct alignas(128) Frame {
     std::uint16_t parts[ranks][pitch];
-    std::uint16_t result[ranks * pitch];
-    // A rank has exactly one writer per phase and slot. Zero is never sent.
-    alignas(128) volatile std::uint32_t ready[2][ranks];
+    // Scatter and gather have disjoint regions, each large enough for
+    // a second word for every pair if all payloads require escaping.
+    volatile std::uint32_t words[2][ranks][pitch];
 };
 } // namespace ix_bulk

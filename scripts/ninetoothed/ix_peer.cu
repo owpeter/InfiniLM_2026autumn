@@ -514,76 +514,57 @@ int send_scores(Mailboxes boxes, int rank, cudaStream_t s, const std::uint16_t *
 #endif
 
 #ifdef IX_PEER_BULK
-static_assert(ranks == ix_bulk::ranks && ix_bulk::elements * sizeof(std::uint16_t) == sizeof(uint4));
+static_assert(ranks == ix_bulk::ranks && ix_bulk::elements == 2);
 
-// Only bit-preserving transport lives here. The six TP8 arithmetic
-// variants below are produced by the same NineToothed sum8 as small rows.
+// ivcore11 has no system-scope membar. Every published pair is its own
+// completion word, including on the fully dense scatter and gather.
+// Issue the whole local stripe first to amortize peer round trips.
 template<bool Gather>
-__global__ void post_panels(Mailboxes boxes, int rank, const std::uint16_t *src,
-                            unsigned shard, unsigned epoch, unsigned stripes) {
-    const unsigned other = rank ^ (blockIdx.x / stripes);
-    if constexpr (Gather) {
-        if (static_cast<int>(other) == rank) return; // already in its final stripe
-    }
-    const unsigned first = (blockIdx.x % stripes) * blockDim.x + threadIdx.x;
+__global__ void exchange_panels(Mailboxes boxes, int rank, const std::uint16_t *src,
+                                unsigned shard, unsigned epoch, unsigned stripes, std::uint16_t *out) {
+    constexpr unsigned phase = Gather ? 1u : 0u;
+    const int other = rank ^ static_cast<int>(blockIdx.x / stripes);
+    const int first = static_cast<int>((blockIdx.x % stripes) * blockDim.x + threadIdx.x);
+    const int step = static_cast<int>(stripes * blockDim.x);
+    auto &local = boxes.buffer[rank][epoch & 1u].bulk;
     auto &peer = boxes.buffer[other][epoch & 1u].bulk;
     const auto *input = Gather ? src : src + other * shard;
-    auto *dest = Gather ? peer.result + rank * shard : peer.parts[rank];
-    const unsigned step = stripes * blockDim.x;
-    if ((reinterpret_cast<std::uintptr_t>(input) & 15u) == 0) {
-        const auto *x = reinterpret_cast<const uint4 *>(input);
-        auto *y = reinterpret_cast<uint4 *>(dest);
-        for (unsigned k = first; k < shard / ix_bulk::elements; k += step) y[k] = x[k];
-    } else {
-        for (unsigned k = first; k < shard; k += step) dest[k] = input[k];
-    }
-    // Finish all peer writes before the next kernel publishes readiness.
-    __threadfence_system();
-}
-
-// One block per device, enqueued after all writers on this stream.
-// No block waits for an unscheduled block on its own device. Do not
-// recycle the slot until every rank has reached the following exchange.
-__global__ void panel_barrier(Mailboxes boxes, int rank, unsigned epoch, unsigned phase) {
-    const auto other = threadIdx.x;
-    if (other < ranks)
-        boxes.buffer[other][epoch & 1u].bulk.ready[phase][rank] = epoch;
-    __threadfence_system();
-    __syncthreads();
-    if (other < ranks) {
-        auto *src = &boxes.buffer[rank][epoch & 1u].bulk.ready[phase][other];
-        unsigned spins = 0;
-        while (*src != epoch) {
-            if (++spins == (1u << 27)) __builtin_trap();
+    auto *dest = Gather ? out + other * shard : local.parts[other];
+    const int pairs = static_cast<int>(shard / ix_bulk::elements);
+    if (rank == other) {
+        if constexpr (!Gather) {
+            for (int i = first; i < pairs; i += step)
+                prompt_pairs::unpack(dest, i, prompt_pairs::pack(input, i));
         }
+        return;
     }
+    auto *send = peer.words[phase][rank];
+    auto *recv = local.words[phase][other];
+    constexpr int burst = IX_PEER_PROMPT_BURST;
+    for (int i = first; i < pairs; i += burst * step)
+        prompt_pairs::push<burst>(send, input, pairs, i, step);
+    for (int i = first; i < pairs; i += burst * step)
+        prompt_pairs::pull<burst>(recv, dest, pairs, i, step);
 }
 
 int bulk_panels(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint16_t *x,
                 unsigned n, unsigned epoch, int variant, unsigned stripes, void *output) {
     const unsigned shard = n / ranks;
     auto &frame = boxes.buffer[rank][epoch & 1u].bulk;
-    post_panels<false><<<ranks * stripes, ix_bulk::lanes, 0, stream>>>(boxes, rank, x, shard, epoch, stripes);
+    auto *y = static_cast<std::uint16_t *>(output);
+    auto *own = y + rank * shard;
+    exchange_panels<false><<<ranks * stripes, ix_bulk::lanes, 0, stream>>>(
+        boxes, rank, x, shard, epoch, stripes, nullptr);
     auto status = cudaGetLastError();
-    if (status != cudaSuccess) return static_cast<int>(status);
-    panel_barrier<<<1, 64, 0, stream>>>(boxes, rank, epoch, 0);
-    status = cudaGetLastError();
     if (status != cudaSuccess) return static_cast<int>(status);
     std::uint64_t sizes[]{ranks, shard};
     std::int64_t strides[]{ix_bulk::pitch, 1};
-    // The reduction overwrites only this rank's private output stripe.
-    // Other ranks write disjoint stripes, including during a skewed launch.
-    auto *own = frame.result + rank * shard;
+    // No write to output occurs before all local input reads have finished.
     int rc = bulk_kernels[variant](stream, {frame.parts, sizes, strides}, {own, sizes + 1, strides + 1});
     if (rc) return rc;
-    post_panels<true><<<ranks * stripes, ix_bulk::lanes, 0, stream>>>(boxes, rank, own, shard, epoch, stripes);
-    status = cudaGetLastError();
-    if (status != cudaSuccess) return static_cast<int>(status);
-    panel_barrier<<<1, 64, 0, stream>>>(boxes, rank, epoch, 1);
-    status = cudaGetLastError();
-    if (status != cudaSuccess) return static_cast<int>(status);
-    return static_cast<int>(cudaMemcpyAsync(output, frame.result, n * sizeof(std::uint16_t),
-                                             cudaMemcpyDeviceToDevice, stream));
+    exchange_panels<true><<<ranks * stripes, ix_bulk::lanes, 0, stream>>>(
+        boxes, rank, own, shard, epoch, stripes, y);
+    return static_cast<int>(cudaGetLastError());
 }
 #endif
 
