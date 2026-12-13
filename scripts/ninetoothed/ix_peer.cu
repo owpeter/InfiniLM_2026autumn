@@ -1,6 +1,7 @@
 // CoreX stream transport for the NineToothed sum8 AOT. No arithmetic on
 // activations here. The payloads are copied bit-for-bit to peer staging rows.
 #include "nt_ix_peer.h"
+#include "ix_column_tiles.h"
 #include <cuda_runtime.h>
 #ifdef NDEBUG
 #undef NDEBUG
@@ -53,6 +54,37 @@ struct Group {
 // We use two alternating slots: a writer cannot publish round i+2 until
 // every rank has published i+1, after its reduction of i has finished.
 enum class Phase { Full, Scatter, Gather };
+
+#ifndef IX_PEER_COLUMN_THREADS
+#define IX_PEER_COLUMN_THREADS 128
+#endif
+
+template<Phase phase>
+constexpr int column_workers = phase == Phase::Full ? lanes : IX_PEER_COLUMN_THREADS;
+
+#ifdef IX_PEER_PAIR_COLUMNS
+template<Phase phase>
+constexpr int pair_workers = column_workers<phase>;
+#else
+template<Phase phase>
+constexpr int pair_workers = lanes;
+#endif
+
+#ifdef IX_PEER_WARP_RUNS
+__device__ __forceinline__ bool repeated_tile(bool same) {
+#ifdef IX_PEER_VOTE
+    const int all = __all_sync(0xffffffffffffffffull, static_cast<int>(same));
+    // Only a lane that compared its own raw values equal may encode a run.
+    return (all != 0) && same;
+#else
+    unsigned int unanimous = same;
+#pragma unroll
+    for (int step = 1; step < warpSize; step <<= 1)
+        unanimous &= __shfl_xor_sync(0xffffffffffffffffull, unanimous, step);
+    return unanimous != 0;
+#endif
+}
+#endif
 
 template<int Stripes, Phase phase>
 __global__ void publish(Mailboxes peers, int rank, const std::uint16_t *src, int n,
@@ -162,15 +194,16 @@ __global__ void columns(Mailboxes peers, int rank, const std::uint16_t *src, uns
     constexpr int width = phase == Phase::Full ? 2048 : 256;
     constexpr int stride = phase == Phase::Gather ? width : 2048;
     constexpr int offset = phase == Phase::Gather ? 4096 : 0;
-    constexpr int height = phase == Phase::Full || Stripes <= 2 ? 16 : 32 / Stripes;
+    constexpr int threads = column_workers<phase>;
+    constexpr int height = phase == Phase::Full ? 16 : ColumnTile<Stripes, threads, false>::height;
     const int other = rank ^ (static_cast<int>(blockIdx.x) / Stripes);
-    const int first = (static_cast<int>(blockIdx.x) % Stripes) * lanes + static_cast<int>(threadIdx.x);
+    const int first = (static_cast<int>(blockIdx.x) % Stripes) * threads + static_cast<int>(threadIdx.x);
     auto &local = peers.buffer[rank][seq & 1u];
     auto &peer = peers.buffer[other][seq & 1u];
     const auto *input = src + (phase == Phase::Scatter ? other * width : 0);
     constexpr unsigned int run = 0x80000000u;
     const auto tag = (seq % 32767u + 1u) << 16;
-    for (int item = first; item < (16 / height) * width; item += Stripes * lanes) {
+    for (int item = first; item < (16 / height) * width; item += Stripes * threads) {
         const int row = item / width * height;
         const int col = item % width;
         const int entry = row * width + col;
@@ -185,12 +218,7 @@ __global__ void columns(Mailboxes peers, int rank, const std::uint16_t *src, uns
 #ifdef IX_PEER_WARP_RUNS
         // Keep the dense fallback coalesced even when only some columns
         // repeat. All lanes enter here because width is a multiple of 128.
-        unsigned int unanimous = same;
-#pragma unroll
-        for (int step = 1; step < warpSize; step <<= 1) {
-            unanimous &= __shfl_xor_sync(0xffffffffffffffffull, unanimous, step);
-        }
-        same = unanimous != 0;
+        same = repeated_tile(same);
 #endif
         if (other != rank) {
             auto *send = &peer.words[rank][offset + entry];
@@ -223,10 +251,10 @@ template<Phase phase>
 int transport(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint16_t *x,
               unsigned int epoch, int stripes, std::uint16_t *out) {
     switch (stripes) {
-        case 1: columns<1, phase><<<ranks, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
-        case 2: columns<2, phase><<<ranks * 2, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
-        case 4: columns<4, phase><<<ranks * 4, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
-        default: columns<8, phase><<<ranks * 8, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
+        case 1: columns<1, phase><<<ranks, column_workers<phase>, 0, stream>>>(boxes, rank, x, epoch, out); break;
+        case 2: columns<2, phase><<<ranks * 2, column_workers<phase>, 0, stream>>>(boxes, rank, x, epoch, out); break;
+        case 4: columns<4, phase><<<ranks * 4, column_workers<phase>, 0, stream>>>(boxes, rank, x, epoch, out); break;
+        default: columns<8, phase><<<ranks * 8, column_workers<phase>, 0, stream>>>(boxes, rank, x, epoch, out); break;
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -242,16 +270,18 @@ __global__ void pairs(Mailboxes peers, int rank, const std::uint16_t *src, unsig
     constexpr int width = phase == Phase::Full ? 2048 : 256;
     constexpr int stride = phase == Phase::Gather ? width : 2048;
     constexpr int offset = phase == Phase::Gather ? 8192 : 0;
-    constexpr int height = phase == Phase::Full ? 1 : 16 / Stripes;
-    constexpr int pitch = phase == Phase::Full ? width / 2 : Stripes * width / 2;
+    constexpr int threads = pair_workers<phase>;
+    using Tile = ColumnTile<Stripes, threads, true>;
+    constexpr int height = phase == Phase::Full ? 1 : Tile::height;
+    constexpr int pitch = phase == Phase::Full ? width / 2 : Tile::pitch;
     static_assert(pitch * (1 + 2 * height) <= 8192);
     static_assert(offset + 8192 <= capacity);
     const int other = rank ^ (static_cast<int>(blockIdx.x) / Stripes);
-    const int first = (static_cast<int>(blockIdx.x) % Stripes) * lanes + static_cast<int>(threadIdx.x);
+    const int first = (static_cast<int>(blockIdx.x) % Stripes) * threads + static_cast<int>(threadIdx.x);
     auto &local = peers.buffer[rank][seq & 1u];
     auto &peer = peers.buffer[other][seq & 1u];
     const auto *input = src + (phase == Phase::Scatter ? other * width : 0);
-    for (int item = first; item < pitch; item += Stripes * lanes) {
+    for (int item = first; item < pitch; item += Stripes * threads) {
         const int row = item / (width / 2) * height;
         const int col = item % (width / 2) * 2;
         unsigned int values[height];
@@ -267,9 +297,7 @@ __global__ void pairs(Mailboxes peers, int rank, const std::uint16_t *src, unsig
 #pragma unroll
                 for (int i = 1; i < height; ++i) same &= values[i] == values[0];
 #ifdef IX_PEER_WARP_RUNS
-#pragma unroll
-                for (int step = 1; step < warpSize; step <<= 1)
-                    same &= __shfl_xor_sync(0xffffffffffffffffull, same, step);
+                same = repeated_tile(same != 0);
 #endif
                 pair_bits::send_first(&peer.words[rank][offset + item], pitch, values, same != 0);
                 pair_bits::receive_first(&local.words[other][offset + item], pitch, values);
@@ -357,10 +385,10 @@ int pair_transfer(Mailboxes boxes, int rank, cudaStream_t stream, const std::uin
     }
 #endif
     switch (stripes) {
-        case 1: pairs<1, phase><<<ranks, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
-        case 2: pairs<2, phase><<<ranks * 2, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
-        case 4: pairs<4, phase><<<ranks * 4, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
-        default: pairs<8, phase><<<ranks * 8, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
+        case 1: pairs<1, phase><<<ranks, pair_workers<phase>, 0, stream>>>(boxes, rank, x, epoch, out); break;
+        case 2: pairs<2, phase><<<ranks * 2, pair_workers<phase>, 0, stream>>>(boxes, rank, x, epoch, out); break;
+        case 4: pairs<4, phase><<<ranks * 4, pair_workers<phase>, 0, stream>>>(boxes, rank, x, epoch, out); break;
+        default: pairs<8, phase><<<ranks * 8, pair_workers<phase>, 0, stream>>>(boxes, rank, x, epoch, out); break;
     }
     return static_cast<int>(cudaGetLastError());
 }
