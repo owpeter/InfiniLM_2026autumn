@@ -128,6 +128,18 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
         bool last_only = tokens > 4096;
 #ifdef INFINILM_NT_BIV150
         last_only |= head_comm_ && ix::enabled(ix::LastRows);
+        bool packed_capacity = rows > 1 && rows <= 17;
+#ifdef INFINILM_NT_IX_RANK_MAX
+        static const bool use_max = [] {
+            const char *s = std::getenv("INFINILM_IX_RANK_MAX");
+            return s && std::string(s) == "1";
+        }();
+        // Wider batches require a linked rank-local reduction. No full-logit
+        // gather or sampling path is extended beyond its existing limit.
+        if (rows > 17 && rows <= 33 && ids && use_max && ix::enabled(ix::TpVocab)) {
+            packed_capacity = ix_rank_size(rows - 1) != 0;
+        }
+#endif
 #endif
         if (last_only && rows > 1 && length > 1
             && tokens % (rows - 1) == 0 && tokens / (rows - 1) == length) {
@@ -136,7 +148,7 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
             hidden_states = last->contiguous(runtime)->view({1, rows - 1, width});
         }
 #if defined(INFINILM_NT_IX_TAILS) && defined(INFINILM_NT_IX_RANK_MAX)
-        else if (ids && head_comm_ && ix::enabled(ix::LastRows) && rows > 2 && rows <= 17
+        else if (ids && head_comm_ && ix::enabled(ix::LastRows) && rows > 2 && packed_capacity
                  && tokens > rows - 1 && tokens <= 16384 && length > 1 && width == 2048
                  && hidden_states->size(0) == 1 && hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16) {
             const auto &offsets = *input.input_offsets;
@@ -158,7 +170,7 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
         // then regroup every vocabulary score, including tail tokens.
         if (head_comm_ && ix::enabled(ix::TpVocab) && width == 2048
             && hidden_states->size(0) == 1 && hidden_states->size(1) > 0
-            && hidden_states->size(1) <= 16 && hidden_states->size(1) + 1 == rows
+            && packed_capacity && hidden_states->size(1) + 1 == rows
             && hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16
             && lm_head_->weight() && lm_head_->weight()->is_contiguous()
             && lm_head_->weight()->shape() == infinilm::runtime::Shape{151936, 2048}
@@ -172,10 +184,6 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
             auto part = layers::linear::dense_projection(runtime, hidden_states, w, std::nullopt);
             IX_PHASE_MARK("head_projection");
 #ifdef INFINILM_NT_IX_RANK_MAX
-            static const bool use_max = [] {
-                const char *s = std::getenv("INFINILM_IX_RANK_MAX");
-                return s && std::string(s) == "1";
-            }();
             if (ids && use_max && part && part->is_contiguous() && part->numel() == n * 18992
                 && part->dtype() == DataType::kBFloat16) {
                 const auto words = ix_rank_size(n);
@@ -191,7 +199,7 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
                         *ids = Tensor::empty(runtime, {n}, DataType::kInt64);
                         if (ix_rank_resolve(runtime.stream(), n, joined->data(), (*ids)->data()))
                             throw std::runtime_error("NineToothed global argmax failed");
-                        static std::once_flag reported[17];
+                        static std::once_flag reported[33];
                         std::call_once(reported[n], [=] {
                             std::fprintf(stderr, "[ix-rank-max] active %zu x %zu\n",
                                          static_cast<size_t>(n), static_cast<size_t>(words));
@@ -201,6 +209,8 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
                 }
             }
 #endif
+            // The optional score exchange and merge only accept 1..16 rows.
+            if (n > 16) return {lm_head_->forward(runtime, hidden_states)};
             auto gathered = Tensor::empty(runtime, {1, n, 151936}, hidden_states->dtype());
 #ifdef INFINILM_NT_IX_SCORES
             engine::distributed::gather_model_scores_(runtime, gathered, part, head_comm_);

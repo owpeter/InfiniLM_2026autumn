@@ -115,6 +115,32 @@ class Tuning(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_profiles([self.log(*rows)], self.available, "base")
 
+    def test_optional_packed32(self):
+        self.assertNotIn("PACKED32_LINKED", self.emit({}))
+        with self.assertRaisesRegex(ValueError, "missing packed"):
+            emit_tuning(StringIO(), {}, self.available, [], {}, packed32=True)
+        for name in ("drange32_16_2", "drun_64_4", "pconv32_2128_1", "pfinish_128_1",
+                     "rstep_4_1", "shard_2048_1", "resolve_2048_1"):
+            key = "ix5_" + name
+            d = self.root / key
+            d.mkdir()
+            (d / "probe.so").write_text("packed")
+            (d / (key + ".cpp")).write_text("// test")
+            self.available[key] = (d, sha(d / "probe.so"))
+        stream, sources = StringIO(), []
+        table = {"step": {"16": "ix5_rstep_4_1"}}
+        emit_tuning(stream, table, self.available, sources, {}, packed32=True)
+        header = stream.getvalue()
+        self.assertEqual(len(set(sources)), 7)
+        self.assertEqual(len(sources), 7)
+        self.assertEqual(header.count("n >= 17 && n <= 32"), 4)
+        self.assertEqual(header.count("t <= 4096)"), 2)
+        self.assertIn("if (n == 16)", header)
+        self.assertIn("{10, launch_ix5_shard_2048_1, launch_ix5_resolve_2048_1}", header)
+        (d / "probe.so").write_text("different")
+        with self.assertRaisesRegex(ValueError, "changed library"):
+            emit_tuning(StringIO(), table, self.available, [], {}, packed32=True)
+
     def test_default(self):
         header = self.emit(read_profiles([], {}))
         self.assertNotIn("launch_", header)

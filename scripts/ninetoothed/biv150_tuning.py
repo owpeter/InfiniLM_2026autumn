@@ -243,7 +243,7 @@ def read_profiles(paths, available, experts=None):
     return schedules
 
 
-def emit_tuning(header, schedules, available, sources, split):
+def emit_tuning(header, schedules, available, sources, split, *, packed32=False):
     def emit(line):
         print(line, file=header)
 
@@ -393,6 +393,17 @@ def emit_tuning(header, schedules, available, sources, split):
             raise ValueError("incompatible rank-local reductions")
         vocab.append((int(tag), (18992 + width - 1) // width, start, finish))
 
+    if packed32:
+        # A second boundary lookup tile is necessary for both the convolution
+        # and the scan. The other kernels have a dynamic request dimension.
+        for name in ("ix5_drange32_16_2", "ix5_drun_64_4", "ix5_pconv32_2128_1",
+                     "ix5_pfinish_128_1", "ix5_rstep_4_1", "ix5_shard_2048_1",
+                     "ix5_resolve_2048_1"):
+            if name not in available:
+                raise ValueError(f"missing packed request kernel {name}")
+            bind(name, name.split("_")[1])
+        emit("#define INFINILM_IX_PACKED32_LINKED 1")
+
     emit("#define INFINILM_IX_TUNED_LINKED 1")
     for f, n in (("Norm", 5), ("Parts", 3), ("Combine", 2), ("Prepare", 6), ("Scan", 11),
                  ("Factor", 7), ("Chunk", 12), ("Step", 7), ("Joint", 10), ("Pick", 5),
@@ -425,12 +436,19 @@ def emit_tuning(header, schedules, available, sources, split):
     emit("struct Projection { ConvolveFn conv; CommitFn finish; };")
     for name, function, table in (("RaggedScan", "ragged_fn", ragged), ("Projection", "projection_fn", projection)):
         emit(f"inline {name} {function}(unsigned long long n, unsigned long long t) {{")
+        if packed32:
+            pair = ("launch_ix5_drange32_16_2, launch_ix5_drun_64_4" if function == "ragged_fn"
+                    else "launch_ix5_pconv32_2128_1, launch_ix5_pfinish_128_1")
+            emit("    if (n >= 17 && n <= 32 && t >= 64 * n && t <= 256 * n && t <= 4096)"
+                 f" return {{{pair}}};")
         for lo, hi, a, b, first, second in table:
             emit(f"    if (n >= {lo} && n <= {hi} && t >= {a} * n && t <= {b} * n)"
                  f" return {{launch_{first}, launch_{second}}};")
         emit("    return {};\n}")
     emit("struct DecodeStep { StepFn step; JointFn joint; };")
     emit("inline DecodeStep step_fn(unsigned long long n) {")
+    if packed32:
+        emit("    if (n >= 17 && n <= 32) return {launch_ix5_rstep_4_1, nullptr};")
     for n, step, joint in steps:
         emit(f"    if (n == {n}) return {{{step}, {joint}}};")
     emit("    return {};\n}")
@@ -440,6 +458,8 @@ def emit_tuning(header, schedules, available, sources, split):
     emit("    return nullptr;\n}")
     emit("struct Vocab { unsigned parts; CombineFn shard; CombineFn resolve; };")
     emit("inline Vocab vocab_fn(unsigned long long n) {")
+    if packed32:
+        emit("    if (n >= 17 && n <= 32) return {10, launch_ix5_shard_2048_1, launch_ix5_resolve_2048_1};")
     for n, parts, start, finish in vocab:
         emit(f"    if (n == {n}) return {{{parts}, launch_{start}, launch_{finish}}};")
     emit("    return {};\n}")

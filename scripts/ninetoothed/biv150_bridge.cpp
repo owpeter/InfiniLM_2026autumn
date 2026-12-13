@@ -9,6 +9,11 @@
 
 namespace {
 using Count = std::uint64_t;
+#ifdef INFINILM_IX_PACKED32_LINKED
+constexpr Count max_packed_requests = 32;
+#else
+constexpr Count max_packed_requests = 16;
+#endif
 
 // Descriptors borrow these small stack arrays for the duration of a launch.
 // Each function accepts only dense inputs checked by its model-side guard.
@@ -190,7 +195,7 @@ extern "C" int ix_delta(void *stream, Count n, Count rows,
                        const void *cu, const void *in, const void *out,
                        const void *a_log, const void *bias, void *qkv, void *g,
                        void *beta, void *z) {
-    if (!n || n > 16 || !rows || !packed || !weight || !state || !cu || !in || !out ||
+    if (!n || n > max_packed_requests || !rows || !packed || !weight || !state || !cu || !in || !out ||
         !a_log || !bias || !qkv || !g || !beta || !z) return -1;
     return ix5_delta(stream, view(packed, n, 1544), view(weight, 1024, 1, 4),
                      view(state, rows, 1024, 3), view(cu, n + 1), view(in, n), view(out, n),
@@ -202,7 +207,7 @@ extern "C" int ix_delta(void *stream, Count n, Count rows,
 #include "nt_ix_heads.h"
 extern "C" int ix_packed_tails(void *stream, Count tokens, Count requests,
                                const void *hidden, const void *offsets, void *out) {
-    if (!requests || requests > 16 || requests > tokens || tokens > 16384 ||
+    if (!requests || requests > max_packed_requests || requests > tokens || tokens > 16384 ||
         !hidden || !offsets || !out || hidden == out || offsets == out) return -1;
     return ix5_tails(stream, view(hidden, tokens, 2048), view(offsets, requests + 1), view(out, requests, 2048));
 }
