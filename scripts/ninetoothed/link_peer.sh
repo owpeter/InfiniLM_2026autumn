@@ -31,6 +31,8 @@ flags=()
 case "${IX_PEER_TRANSPORT:-volatile}" in
     volatile) ;;
     volatile-trap) flags=(-DIX_PEER_TRAP);;
+    scatter-trap) flags=(-DIX_PEER_TRAP -DIX_PEER_SCATTER);;
+    scatter-bypass-trap) flags=(-DIX_PEER_COREX -DIX_PEER_TRAP -DIX_PEER_SCATTER);;
     bypass) flags=(-DIX_PEER_COREX);;
     bypass-trap) flags=(-DIX_PEER_COREX -DIX_PEER_TRAP);;
     *) echo "Unrecognized CoreX transport" >&2; exit 2 ;;

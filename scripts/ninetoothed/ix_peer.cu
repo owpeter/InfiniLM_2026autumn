@@ -43,15 +43,25 @@ struct Group {
 // waits for the peer it has just published to. Both ranks publish first.
 // We use two alternating slots: a writer cannot publish round i+2 until
 // every rank has published i+1, after its reduction of i has finished.
-template<int Stripes>
-__global__ void publish(Mailboxes peers, int rank, const std::uint16_t *input, int n, unsigned int seq) {
+enum class Phase { Full, Scatter, Gather };
+
+template<int Stripes, Phase phase>
+__global__ void publish(Mailboxes peers, int rank, const std::uint16_t *src, int n,
+                        unsigned int seq, std::uint16_t *output) {
     const int stripe = static_cast<int>(blockIdx.x) % Stripes;
     const int other = rank ^ (static_cast<int>(blockIdx.x) / Stripes);
     const unsigned int bank = seq & 1u;
+    // Scatter sends the destination rank's slice. Gather publishes our
+    // completed local slice and places incoming slices at their final offsets.
+    // Distinct tagged regions let a fast peer enter gather before local
+    // scatter has drained its receive slots.
+    constexpr int begin = phase == Phase::Gather ? capacity / ranks : 0;
+    const auto *input = src + (phase == Phase::Scatter ? other * n : 0);
     auto &dest = peers.buffer[other][bank];
     auto &local = peers.buffer[rank][bank];
     const int first = stripe * lanes + static_cast<int>(threadIdx.x);
     if (other == rank) {
+        if constexpr (phase == Phase::Gather) return;
         for (int i = first; i < n; i += Stripes * lanes) local.data[other][i] = input[i];
         return;
     }
@@ -63,8 +73,8 @@ __global__ void publish(Mailboxes peers, int rank, const std::uint16_t *input, i
 #if defined(IX_PEER_COREX)
     // The CoreX descriptors carry the warp-uniform base, the byte offset varies
     // by lane. Do not reuse a waiting lane's cached copy of a receive word.
-    auto send = __build_desc(readfirstlane(const_cast<std::uint32_t *>(&dest.words[rank][0])));
-    auto recv = __build_desc(readfirstlane(const_cast<std::uint32_t *>(&local.words[other][0])));
+    auto send = __build_desc(readfirstlane(const_cast<std::uint32_t *>(&dest.words[rank][begin])));
+    auto recv = __build_desc(readfirstlane(const_cast<std::uint32_t *>(&local.words[other][begin])));
     typeTraits<4> access;
     for (int i = first; i < n; i += Stripes * lanes) {
         unsigned int payload = tag | static_cast<unsigned int>(input[i]);
@@ -72,14 +82,14 @@ __global__ void publish(Mailboxes peers, int rank, const std::uint16_t *input, i
     }
 #else
     for (int i = first; i < n; i += Stripes * lanes)
-        dest.words[rank][i] = tag | static_cast<unsigned int>(input[i]);
+        dest.words[rank][begin + i] = tag | static_cast<unsigned int>(input[i]);
 #endif
     for (int i = first; i < n; i += Stripes * lanes) {
         unsigned int loops = 0;
 #if defined(IX_PEER_COREX)
         auto word = access.vFetch<loadCV>(recv, i * 4, 0);
 #else
-        auto word = local.words[other][i];
+        auto word = local.words[other][begin + i];
 #endif
         while ((word & 0xffff0000u) != tag) {
             if (++loops == (1u << 27)) {
@@ -93,17 +103,33 @@ __global__ void publish(Mailboxes peers, int rank, const std::uint16_t *input, i
 #if defined(IX_PEER_COREX)
             word = access.vFetch<loadCV>(recv, i * 4, 0);
 #else
-            word = local.words[other][i];
+            word = local.words[other][begin + i];
 #endif
         }
-        local.data[other][i] = static_cast<std::uint16_t>(word);
+        if constexpr (phase == Phase::Gather) {
+            output[other * n + i] = static_cast<std::uint16_t>(word);
+        } else {
+            local.data[other][i] = static_cast<std::uint16_t>(word);
+        }
 #if defined(IX_PEER_COREX)
         unsigned int zero = 0;
         access.vStore<storeCG>(zero, recv, i * 4, 0);
 #else
-        local.words[other][i] = 0;
+        local.words[other][begin + i] = 0;
 #endif
     }
+}
+
+template<Phase phase>
+int exchange(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint16_t *x, int n,
+             unsigned int epoch, int stripes, std::uint16_t *out) {
+    switch (stripes) {
+        case 1: publish<1, phase><<<ranks, lanes, 0, stream>>>(boxes, rank, x, n, epoch, out); break;
+        case 2: publish<2, phase><<<ranks * 2, lanes, 0, stream>>>(boxes, rank, x, n, epoch, out); break;
+        case 4: publish<4, phase><<<ranks * 4, lanes, 0, stream>>>(boxes, rank, x, n, epoch, out); break;
+        default: publish<8, phase><<<ranks * 8, lanes, 0, stream>>>(boxes, rank, x, n, epoch, out); break;
+    }
+    return static_cast<int>(cudaGetLastError());
 }
 
 void dispose(Group *g) {
@@ -186,17 +212,26 @@ extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t co
     const unsigned int epoch = ++counter;
     auto s = static_cast<cudaStream_t>(stream);
     auto *x = static_cast<const std::uint16_t *>(src);
-    const int nv = static_cast<int>(count);
-    switch (stripes) {
-        case 1: publish<1><<<ranks, lanes, 0, s>>>(g->boxes, rank, x, nv, epoch); break;
-        case 2: publish<2><<<ranks * 2, lanes, 0, s>>>(g->boxes, rank, x, nv, epoch); break;
-        case 4: publish<4><<<ranks * 4, lanes, 0, s>>>(g->boxes, rank, x, nv, epoch); break;
-        default: publish<8><<<ranks * 8, lanes, 0, s>>>(g->boxes, rank, x, nv, epoch); break;
-    }
-    const auto err = cudaGetLastError();
-    if (err != cudaSuccess) return static_cast<int>(err);
     auto *base = &g->boxes.buffer[rank][epoch & 1u].data[0][0];
-    std::uint64_t shape[]{8, count}, output[]{count};
     std::int64_t strides[]{capacity, 1}, flat[]{1};
+#ifdef IX_PEER_SCATTER
+    // The first publication completes before any write to the user's buffer,
+    // so exact input/output aliasing remains safe on all ranks. Each rank
+    // reduces 1/8 of the columns in exactly the same FP32 order as Full.
+    if (count == capacity) {
+        constexpr int chunk = capacity / ranks;
+        auto *y = static_cast<std::uint16_t *>(dst);
+        auto *local = y + rank * chunk;
+        int rc = exchange<Phase::Scatter>(g->boxes, rank, s, x, chunk, epoch, stripes, nullptr);
+        if (rc) return rc;
+        std::uint64_t shape[]{ranks, chunk}, output[]{chunk};
+        rc = kernels[variant](stream, {base, shape, strides}, {local, output, flat});
+        if (rc) return rc;
+        return exchange<Phase::Gather>(g->boxes, rank, s, local, chunk, epoch, stripes, y);
+    }
+#endif
+    int rc = exchange<Phase::Full>(g->boxes, rank, s, x, static_cast<int>(count), epoch, stripes, nullptr);
+    if (rc) return rc;
+    std::uint64_t shape[]{ranks, count}, output[]{count};
     return kernels[variant](stream, {base, shape, strides}, {dst, output, flat});
 }
