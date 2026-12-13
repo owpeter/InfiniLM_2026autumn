@@ -1,4 +1,10 @@
 #include "communication_group.hpp"
+#ifdef INFINILM_NT_IX_PEER
+#include "nt_ix_peer.h"
+#include <array>
+#include <cstdio>
+#include <shared_mutex>
+#endif
 #include "execution/graph/graph.hpp"
 #include "runtime/runtime.hpp"
 #include "tcp_rendezvous.hpp"
@@ -142,6 +148,95 @@ void submitNow(Runtime &runtime, Tensor output, const Tensor &input,
         std::_Exit(86);
     }
 }
+
+#ifdef INFINILM_NT_IX_PEER
+// One local TP8 set may own the optional workspace. Independent groups
+// retain their original CCL submission. CommunicationGroup already drains
+// its rank workers before destroying the communicators.
+struct PeerPlan {
+    int variant = -1, stripes = 1;
+};
+
+PeerPlan peerPlan(const char *key) {
+    const char *p = std::getenv(key);
+    if (!p || !*p || std::string(p) == "off") return {};
+    // Exact form, e.g. 2x4 selects AOT tile 2 and four copy stripes.
+    const std::string s(p);
+    if (s.size() != 3 || s[0] < '0' || s[0] > '5' || s[1] != 'x'
+        || (s[2] != '1' && s[2] != '2' && s[2] != '4' && s[2] != '8'))
+        throw std::invalid_argument(std::string("invalid ") + key);
+    return {s[0] - '0', s[2] - '0'};
+}
+
+struct PeerState {
+    std::shared_mutex mutex;
+    void *context = nullptr;
+    std::array<infinicclComm_t, 8> comm{};
+    std::array<int, 8> device{};
+    PeerPlan single, batch;
+};
+
+PeerState &peerState() {
+    static PeerState peers;
+    return peers;
+}
+
+void registerPeers(const std::vector<int> &devices, const std::vector<infinicclComm_t> &comms) {
+    if (devices.size() != 8 || comms.size() != 8) return;
+    auto single = peerPlan("INFINILM_IX_SUM1");
+    auto batch = peerPlan("INFINILM_IX_SUM16");
+    if (single.variant < 0 && batch.variant < 0) return;
+    auto &ctx = peerState();
+    std::unique_lock<std::shared_mutex> lock(ctx.mutex);
+    if (ctx.context) return;
+    if (int rc = ix_peer_create(devices.data(), &ctx.context)) {
+        std::fprintf(stderr, "[ix-sum8] setup unavailable (%d), retaining InfiniCCL\n", rc);
+        return;
+    }
+    std::copy(comms.begin(), comms.end(), ctx.comm.begin());
+    std::copy(devices.begin(), devices.end(), ctx.device.begin());
+    ctx.single = single;
+    ctx.batch = batch;
+    std::fprintf(stderr, "[ix-sum8] active %dx%d %dx%d\n",
+                 single.variant, single.stripes, batch.variant, batch.stripes);
+}
+
+void releasePeers(const std::vector<infinicclComm_t> &comms) {
+    if (comms.size() != 8) return;
+    auto &ctx = peerState();
+    std::unique_lock<std::shared_mutex> lock(ctx.mutex);
+    if (ctx.context && std::equal(comms.begin(), comms.end(), ctx.comm.begin())) {
+        ix_peer_release(ctx.context);
+        ctx.context = nullptr;
+        ctx.comm.fill(nullptr);
+    }
+}
+
+bool submitPeers(Runtime &runtime, Tensor output, const Tensor &input, infinicclComm_t communicator) {
+    const auto count = input->numel();
+    if ((count != 2048 && count != 32768) || input->ndim() < 2
+        || input->size(input->ndim() - 1) != 2048 || runtime.isGraphRecording()
+        || runtime.graphCaptureState() != infinilm::execution::graph::GraphManager::CaptureState::kInactive)
+        return false;
+    auto &ctx = peerState();
+    std::shared_lock<std::shared_mutex> lock(ctx.mutex);
+    if (!ctx.context) return false;
+    auto plan = count == 2048 ? ctx.single : ctx.batch;
+    if (plan.variant < 0) return false;
+    const auto found = std::find(ctx.comm.begin(), ctx.comm.end(), communicator);
+    if (found == ctx.comm.end()) return false;
+    const int rank = static_cast<int>(found - ctx.comm.begin());
+    if (ctx.device[rank] != runtime.device().index())
+        throw std::logic_error("BI-V150 TP8 communicator/device mismatch");
+    submitNow(runtime, output, input,
+              [=, context = ctx.context](const void *src, void *dst, void *stream) {
+                  if (ix_peer_sum(context, rank, stream, count, src, dst, plan.variant, plan.stripes))
+                      std::_Exit(86); // Like native CCL, never retry a partially submitted operation.
+                  return infinicclSuccess;
+              });
+    return true;
+}
+#endif
 
 // This only handles existing graph ownership/submission. It has no operation
 // key, dispatcher, instance/cache, derived operator or computation policy.
@@ -304,6 +399,14 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
     requireSubmissionPolicy(runtime);
     const auto dtype = cclDataType(input->dtype());
     const auto count = input->numel();
+#ifdef INFINILM_NT_IX_PEER
+    if (runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
+        && dtype == infinicclBFloat16 && op == infinicclSum
+        && submitPeers(runtime, output, input, communicator)) {
+        INFINILM_TRACE_OP(NineToothedPeerSum, output);
+        return;
+    }
+#endif
     submitCollective(runtime, output, input, true,
                      [count, dtype, op, communicator](const void *src, void *dst, void *stream) {
                          return infinicclAllReduce(src, dst, count, dtype, op, communicator, stream);
@@ -530,6 +633,11 @@ CommunicationGroup::CommunicationGroup(const DistConfig &dist_config,
                 local_tp_size,
                 pp_world_size);
         }
+#ifdef INFINILM_NT_IX_PEER
+        if (dist_config_.pp_size == 1 && tp_size == 8
+            && device_type_ == infinilm::runtime::Device::Type::kIluvatar)
+            registerPeers(dist_config_.tp_device_ids, communicators_);
+#endif
     } catch (...) {
         destroyCommunicators(
             device_type_, dist_config_.tp_device_ids, world_communicators_);
@@ -563,6 +671,9 @@ int CommunicationGroup::tp_size() const {
 }
 
 CommunicationGroup::~CommunicationGroup() {
+#ifdef INFINILM_NT_IX_PEER
+    if (device_type_ == infinilm::runtime::Device::Type::kIluvatar) releasePeers(communicators_);
+#endif
     destroyCommunicators(device_type_, dist_config_.tp_device_ids, world_communicators_);
     destroyCommunicators(device_type_, dist_config_.tp_device_ids, communicators_);
 }
