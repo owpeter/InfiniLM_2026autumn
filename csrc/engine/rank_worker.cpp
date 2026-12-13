@@ -1,4 +1,5 @@
 #include "rank_worker.hpp"
+#include "nt_ix_submit_clock.hpp"
 #ifdef INFINILM_NT_IX_RANK_MAX
 #include "../models/qwen3_next/qwen3_next_for_causal_lm.hpp"
 #endif
@@ -732,6 +733,7 @@ void RankWorker::thread_loop() {
                 }
                 cv_.notify_all();
             } else if (local_cmd == Command::RUN) {
+                IX_SUBMIT_SPAN(rank_info_.tp_rank);
                 try {
                     if (nsa_pool_epoch_) {
                         nsa_drain_required_ = true;
@@ -874,12 +876,14 @@ void RankWorker::thread_loop() {
 #endif
                             // Fall back to eager mode
                             if (!logits) {
+                                IX_SUBMIT_MARK(1);
                                 auto model_args = effective_args.to_model_input(
                                     rank_info_.device,
                                     forward_context_,
                                     attention_backend_ == backends::AttentionBackend::STATIC_ATTN,
                                     false,
                                     logical_kv_upper_bound, nsa_proof);
+                                IX_SUBMIT_MARK(2);
                                 if (attention_backend_ == backends::AttentionBackend::STATIC_ATTN
                                     && model_config_->get_kv_quant_scheme() == quantization::KVQuantAlgo::NONE
                                     && model_args.input_ids && model_args.input_ids.value()->ndim() == 2
@@ -941,6 +945,7 @@ void RankWorker::thread_loop() {
                                         effective_args.input_offsets, local_args.cu_seqlens,
                                         effective_args.block_tables, local_args.slot_mapping);
                                 }
+                                IX_SUBMIT_MARK(3);
 #ifdef INFINILM_NT_IX_RANK_MAX
                                 const bool token_request = local_args.tokens_only && parameter_greedy
                                     && !local_args.sample_all_positions && !local_args.target_hidden_states
@@ -953,6 +958,7 @@ void RankWorker::thread_loop() {
 #else
                                 auto model_output = model_->forward(model_args, forward_context_);
 #endif
+                                IX_SUBMIT_MARK(4);
                                 logits = model_output.logits;
                                 hidden_states = model_output.hidden_states;
                             }
@@ -998,6 +1004,7 @@ void RankWorker::thread_loop() {
                                         (void)std::uniform_real_distribution<float>(0, 1)(rng_);
                                 }
                                 auto ids = direct_ids->to(*runtime_, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+                                IX_SUBMIT_MARK(5);
                                 runtime_->syncStream();
                                 output_ = Output{ids, {}, hidden_states, std::move(graph_execution), eager_reason};
                             } else
@@ -1089,6 +1096,7 @@ void RankWorker::thread_loop() {
                                 model_->finish_paged_owner(false); // host success remains Queued, never Completed
                                 forward_context_.nsa_owner.reset();
                             }
+                            IX_SUBMIT_EMIT();
                             job_done_ = true;
                         } catch (...) {
                             const auto run_error = std::current_exception(); // active catch, never destructor

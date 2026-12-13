@@ -149,6 +149,9 @@ target("_infinilm")
         if os.getenv("INFINILM_NT_BIV150") == "1" then
             add_defines("INFINILM_NT_BIV150")
             add_links("infinilm_nt_biv150")
+            if os.getenv("INFINILM_NT_IX_SUBMIT_CLOCK") == "1" then
+                add_defines("INFINILM_NT_IX_SUBMIT_CLOCK")
+            end
             if os.getenv("INFINILM_NT_IX_INPUT_PACKET") == "1" then
                 add_defines("INFINILM_NT_IX_INPUT_PACKET")
             end

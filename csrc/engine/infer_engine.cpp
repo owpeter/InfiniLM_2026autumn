@@ -1,4 +1,5 @@
 #include "infer_engine.hpp"
+#include "nt_ix_submit_clock.hpp"
 #include "nt_ix_packet_transfer.hpp"
 #include "../cache/kv_cache.hpp"
 #include "../config/config_factory.hpp"
@@ -524,14 +525,20 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
             }
         }
     }
+    IX_SUBMIT_SPAN(-1,
+                   input.total_sequence_lengths && *input.total_sequence_lengths
+                       ? input.total_sequence_lengths.value()->numel() : 0,
+                   input.input_ids && *input.input_ids ? input.input_ids.value()->numel() : 0);
     // Trigger each worker to run inference
     for (auto &worker : workers_) {
         worker->run(input);
     }
+    IX_SUBMIT_MARK(1);
     // Wait for all workers
     for (auto &worker : workers_) {
         worker->wait();
     }
+    IX_SUBMIT_MARK(2);
 
     auto output = workers_[0]->get_output();
     // Completed worker output remains a mutable borrowed view, not a snapshot.
@@ -546,6 +553,7 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
     output.output_ids = completed_view(output.output_ids);
     output.logits = completed_view(output.logits);
     output.hidden_states = completed_view(output.hidden_states);
+    IX_SUBMIT_EMIT();
     return output;
 }
 
