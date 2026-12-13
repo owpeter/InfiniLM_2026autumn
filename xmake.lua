@@ -83,6 +83,9 @@ end
 
 target("infinilm_runtime")
     set_default(false)
+    if os.getenv("INFINILM_NT_IX_LOAD_ROWS") == "1" then
+        add_defines("INFINILM_NT_IX_LOAD_ROWS")
+    end
     set_kind("shared")
     set_languages("cxx17")
     add_defines("USE_INFINIRT_GRAPH")

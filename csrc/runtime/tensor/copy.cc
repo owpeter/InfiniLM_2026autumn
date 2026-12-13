@@ -1,4 +1,9 @@
 #include "execution/submit.hpp"
+#ifdef INFINILM_NT_IX_LOAD_ROWS
+#include "ix_checkpoint.hpp"
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include "runtime/context.hpp"
 #include "runtime/dtype.hpp"
 #include "runtime/owner_drain_fail_stop.hpp"
@@ -13,6 +18,16 @@
 
 namespace infinilm::runtime {
 namespace {
+
+#ifdef INFINILM_NT_IX_LOAD_ROWS
+struct RowCopies {
+    std::size_t calls = 0, bytes = 0, compared = 0;
+    ~RowCopies() {
+        if (calls)
+            std::fprintf(stderr, "ix_checkpoint calls=%zu bytes=%zu compared=%zu\n", calls, bytes, compared);
+    }
+};
+#endif
 
 void copyCpuStrided(std::byte *dst,
                     const std::byte *src,
@@ -334,10 +349,40 @@ void TensorImpl::copy_from(Runtime &runtime, Tensor src) {
         const std::byte *host_data = src->data();
         if (!src->is_contiguous()) {
             gathered.resize(this->nbytes());
-            auto contiguous = Tensor::from_blob(
-                gathered.data(), src->shape(), src->dtype(), src->device());
-            copyCpuStrided(contiguous->data(), src->data(), src->shape(),
-                           contiguous->strides(), src->strides(), src->element_size());
+            bool packed = false;
+#ifdef INFINILM_NT_IX_LOAD_ROWS
+            // The isolated screening process sets this only during initial
+            // weight publication. Never change the general D2H or view paths.
+            const char *mode = std::getenv("IX_SCREEN_LOAD_ROWS");
+            const bool verify = mode && std::strcmp(mode, "verify") == 0;
+            if (this->device().type() == Device::Type::kIluvatar && mode
+                && (verify || std::strcmp(mode, "rows") == 0)) {
+                if (src->data_.offset > src->data_.memory->size())
+                    throw std::out_of_range("checkpoint view begins outside its owner");
+                packed = ix_checkpoint::pack_rows(gathered.data(), gathered.size(), src->data(),
+                    src->data_.memory->size() - src->data_.offset, src->shape(), src->strides(), src->element_size());
+                if (packed) {
+                    static thread_local RowCopies stats;
+                    if (verify) {
+                        std::vector<std::byte> check(gathered.size());
+                        const Strides strides{static_cast<Stride>(src->shape()[1]), 1};
+                        copyCpuStrided(check.data(), src->data(), src->shape(),
+                                       strides, src->strides(), src->element_size());
+                        if (check != gathered)
+                            throw std::runtime_error("TP8 checkpoint gather changed bytes");
+                        stats.compared += check.size();
+                    }
+                    ++stats.calls;
+                    stats.bytes += gathered.size();
+                }
+            }
+#endif
+            if (!packed) {
+                auto contiguous = Tensor::from_blob(
+                    gathered.data(), src->shape(), src->dtype(), src->device());
+                copyCpuStrided(contiguous->data(), src->data(), src->shape(),
+                               contiguous->strides(), src->strides(), src->element_size());
+            }
             host_data = gathered.data();
         }
         if (this->is_contiguous()) {
