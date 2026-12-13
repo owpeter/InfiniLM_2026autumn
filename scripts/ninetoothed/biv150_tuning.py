@@ -144,7 +144,11 @@ def read_profiles(paths, available, experts=None):
         if not records or not records[-1].get("complete"):
             raise ValueError(f"missing validation summary in {path}")
         report = records[-1]
-        if "step" in report or "picks" in report:
+        if "kernels" in records[0] and "cases" in report and any("all_ratios" in r for r in records):
+            from biv150_panel import panels
+            group, choices = "panel", panels(records, experts)
+            identity = records[0]["probes"]
+        elif "step" in report or "picks" in report:
             group = "step" if "step" in report else "picks"
             choices = dispatch_tiles(records, group, available, experts)
             identity = records[0]["probes"]
@@ -258,7 +262,7 @@ def emit_tuning(header, schedules, available, sources, split):
             bound.add(name)
         return int(fields[2])
 
-    if set(schedules) - {"wide", "sliced", "staged", "addnorm", "vocab", "norm_range", "stage_range", "gemv",
+    if set(schedules) - {"wide", "panel", "sliced", "staged", "addnorm", "vocab", "norm_range", "stage_range", "gemv",
                             "blocks", "step", "picks", "ragged", "prompt_delta"}:
         raise ValueError("unknown tuning group")
     for op, name in sorted(schedules.get("wide", {}).items()):
@@ -274,6 +278,13 @@ def emit_tuning(header, schedules, available, sources, split):
             emit(f"constexpr int ix5_widedown_width = {width};")
         emit(f"constexpr auto ix5_wide{op} = launch_{name};")
         emit(f"#define INFINILM_IX_WIDE_{op.upper()} 1")
+
+    for group, name in sorted(schedules.get("panel", {}).items()):
+        if group not in ("partial", "short"):
+            raise ValueError("unknown batch range")
+        bind(name, "panelgate")
+        emit(f"constexpr auto ix5_{group}_gate = launch_{name};")
+        emit(f"#define INFINILM_IX_PANEL_{group.upper()} 1")
 
     gemv = schedules.get("gemv")
     if gemv:

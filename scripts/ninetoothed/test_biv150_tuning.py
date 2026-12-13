@@ -404,5 +404,25 @@ class Tuning(unittest.TestCase):
             routed(rows[:1] + rows[2:], old)
 
 
+    def test_panel_gains_must_hold_on_disjoint_and_invalid_experts(self):
+        from biv150_panel import DOWN, GATE, ROUTES, SPANS, selection
+
+        rows = []
+        names = dict(plan0=[GATE, DOWN], plan1=["ix5_panelgate_10512_1", DOWN])
+        for n in SPANS["partial"]:
+            for case in ROUTES:
+                data = {k: dict(samples=[[x, x]] * 9, device=x, host=x)
+                        for k, x in (("plan0", 10.), ("plan1", 8.))}
+                rows.append(dict(n=n, case=case, names=names, times=data, paired=True))
+        rows.append(dict(group="partial", pair=names["plan1"], middle=1.25, lowest=1.25,
+                         all_ratios=dict(plan0=[1.] * 24, plan1=[1.25] * 24)))
+        self.assertEqual(selection(rows, "partial"), names["plan1"])
+        with self.assertRaises(ValueError):
+            selection(rows[1:], "partial")
+        rows[-2]["times"]["plan1"] = dict(samples=[[12., 12.]] * 9, device=12., host=12.)
+        with self.assertRaises(ValueError):
+            selection(rows, "partial")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -109,7 +109,14 @@ static int project(void *stream, Count n, const void *x, const void *gate,
                       view(anchor, pairs * (2048 / ix5_down_width)));
 #endif
     } else {
-        rc = launch_ix_g4k256w1f(stream, hidden, w13, route, gated);
+        auto gate_fn = launch_ix_g4k256w1f;
+#ifdef INFINILM_IX_PANEL_PARTIAL
+        if (n >= 2 && n < 16) gate_fn = ix5_partial_gate;
+#endif
+#ifdef INFINILM_IX_PANEL_SHORT
+        if (n > 16 && n <= 64) gate_fn = ix5_short_gate;
+#endif
+        rc = gate_fn(stream, hidden, w13, route, gated);
         if (rc) return rc;
         rc = launch_ix_down4_nk_n128k16w2(stream, gated, w2, route, projected);
     }
