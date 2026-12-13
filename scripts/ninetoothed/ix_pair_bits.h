@@ -67,5 +67,47 @@ IX_PAIR_INLINE void receive(volatile unsigned int *ptr, int pitch, unsigned int 
         }
     }
 }
+
+// A dense run need not send an extra header before the first pair. For a
+// second BF16 exponent in [64,191], bits 30 and 29 differ. XOR with mask
+// makes these bits equal. Store just one copy and use bit 31 for the run
+// flag. Low codes 0/1 and ALL other bit patterns use an exact escape word.
+// The remaining Height-1 pairs use the ordinary 32-bit encoding. The last
+// escape slot is 2*Height, within the existing mailbox allocation.
+IX_PAIR_INLINE unsigned int first_code(unsigned int bits) {
+    const unsigned int x = bits ^ mask;
+    const unsigned int compact = (x & 0x3fffffffu) | ((x >> 1) & 0x40000000u);
+    return (((x ^ (x << 1)) & 0x40000000u) || compact < 2u) ? 1u : compact;
+}
+
+IX_PAIR_INLINE unsigned int first_bits(unsigned int code) {
+    const unsigned int x = (code & 0x3fffffffu) | ((code & 0x60000000u) << 1);
+    return x ^ mask;
+}
+
+template<int Height>
+IX_PAIR_INLINE void send_first(volatile unsigned int *ptr, int pitch,
+                               const unsigned int (&values)[Height], bool same) {
+    static_assert(Height >= 2 && Height <= 16);
+    const auto code = first_code(values[0]);
+    if (code == 1u) put(ptr + Height * pitch, Height * pitch, values[0]);
+    ptr[0] = code | (same ? 0x80000000u : 0u);
+    if (!same) {
+#pragma unroll
+        for (int i = 1; i < Height; ++i)
+            put(ptr + i * pitch, Height * pitch, values[i]);
+    }
+}
+
+template<int Height>
+IX_PAIR_INLINE void receive_first(volatile unsigned int *ptr, int pitch, unsigned int (&values)[Height]) {
+    static_assert(Height >= 2 && Height <= 16);
+    const auto word = read(ptr);
+    const auto code = word & 0x7fffffffu;
+    values[0] = code == 1u ? get(ptr + Height * pitch, Height * pitch) : first_bits(code);
+#pragma unroll
+    for (int i = 1; i < Height; ++i)
+        values[i] = (word & 0x80000000u) ? values[0] : get(ptr + i * pitch, Height * pitch);
+}
 } // namespace pair_bits
 #undef IX_PAIR_INLINE

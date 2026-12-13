@@ -29,6 +29,11 @@ with open('peer_tiles.inc', 'x') as f:
 PY
 flags=()
 case "${IX_PEER_TRANSPORT:-volatile}" in
+    first-pair|first-warp)
+        flags=(-DIX_PEER_TRAP -DIX_PEER_SCATTER -DIX_PEER_COLUMNS -DIX_PEER_PAIRS
+               -DIX_PEER_PAIR_COLUMNS -DIX_PEER_FIRST)
+        if [[ "$IX_PEER_TRANSPORT" == first-warp ]]; then flags+=(-DIX_PEER_WARP_RUNS); fi
+        ;;
     pair-scatter) flags=(-DIX_PEER_TRAP -DIX_PEER_SCATTER -DIX_PEER_COLUMNS -DIX_PEER_PAIRS -DIX_PEER_PAIR_COLUMNS);;
     pair-group[1248]) flags=(-DIX_PEER_TRAP -DIX_PEER_SCATTER -DIX_PEER_COLUMNS -DIX_PEER_WARP_RUNS
                               -DIX_PEER_PAIRS "-DIX_PEER_ROW_GROUP=${IX_PEER_TRANSPORT#pair-group}");;

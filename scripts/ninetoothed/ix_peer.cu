@@ -261,8 +261,24 @@ __global__ void pairs(Mailboxes peers, int rank, const std::uint16_t *src, unsig
             values[i] = static_cast<unsigned int>(input[at]) | (static_cast<unsigned int>(input[at + 1]) << 16);
         }
         if (other != rank) {
-            pair_bits::send(&peer.words[rank][offset + item], pitch, values);
-            pair_bits::receive(&local.words[other][offset + item], pitch, values);
+#ifdef IX_PEER_FIRST
+            if constexpr (phase != Phase::Full) {
+                unsigned int same = 1;
+#pragma unroll
+                for (int i = 1; i < height; ++i) same &= values[i] == values[0];
+#ifdef IX_PEER_WARP_RUNS
+#pragma unroll
+                for (int step = 1; step < warpSize; step <<= 1)
+                    same &= __shfl_xor_sync(0xffffffffffffffffull, same, step);
+#endif
+                pair_bits::send_first(&peer.words[rank][offset + item], pitch, values, same != 0);
+                pair_bits::receive_first(&local.words[other][offset + item], pitch, values);
+            } else
+#endif
+            {
+                pair_bits::send(&peer.words[rank][offset + item], pitch, values);
+                pair_bits::receive(&local.words[other][offset + item], pitch, values);
+            }
         }
 #pragma unroll
         for (int i = 0; i < height; ++i) {
