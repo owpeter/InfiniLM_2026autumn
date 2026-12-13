@@ -3,6 +3,9 @@
 #include "../models_registry.hpp"
 #include "qwen3_next_allocate_kv_cache_tensors.hpp"
 #include "runtime/runtime.hpp"
+#ifdef INFINILM_NT_IX_CODEC
+#include "../../engine/distributed/nt_ix_prompt_scope.hpp"
+#endif
 #ifdef INFINILM_NT_BIV150
 #include "nt_biv150.h"
 #ifdef INFINILM_NT_IX_RANK_MAX
@@ -91,6 +94,12 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward(
 infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
     const infinilm::InfinilmModel::Input &input, global_state::ForwardContext &forward_context,
     infinilm::runtime::Tensor *ids) const {
+#endif
+#ifdef INFINILM_NT_IX_CODEC
+    const auto offset_count = input.input_offsets && *input.input_offsets
+                                  ? (*input.input_offsets)->numel()
+                                  : 0;
+    engine::distributed::PromptCodecScope codec_scope(offset_count ? offset_count - 1 : 0);
 #endif
     auto hidden_states = model_->forward(input, forward_context);
     // The sampling path accepts one logits row per request. A rectangular

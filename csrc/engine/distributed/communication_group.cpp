@@ -3,6 +3,7 @@
 #include "models/qwen3_next/nt_ix_small.h"
 #ifdef INFINILM_NT_IX_CODEC
 #include "models/qwen3_next/nt_ix_codec.h"
+#include "nt_ix_prompt_scope.hpp"
 #endif
 #include <cstdio>
 #endif
@@ -534,9 +535,9 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
         auto packed = Tensor::empty(runtime, {32, rows, 64}, input->dtype());
         auto *tmp = packed->data();
 #ifdef INFINILM_NT_IX_CODEC
-        // The extra metadata exchange pays for itself only for large
-        // unrecorded TP8 sums. Dense inputs retain the ordered layout.
-        auto metadata = rows >= 4096 && useCompressed(communicator)
+        // Medium TP8 prompts can opt in for the current forward only.
+        const bool medium = PromptCodecScope::candidate(rows);
+        auto metadata = (rows >= 4096 || medium) && useCompressed(communicator)
                             ? Tensor::empty(runtime, {count / 512}, infinilm::runtime::DataType::kInt32)
                             : Tensor{};
         auto *flags = metadata ? metadata->data() : nullptr;
@@ -549,6 +550,15 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
                 int status = ix_compressed_sum(stream, count, src, dst, tmp, flags,
                                                reducePayload, &ctx, &sent);
                 if (status < 0) std::_Exit(86);
+                if (medium) {
+                    PromptCodecScope::observe(rows, sent, count);
+                    static std::once_flag reported_medium;
+                    std::call_once(reported_medium, [=] {
+                        std::fprintf(stderr, "[ix-medium-codec] active %llu/%llu BF16 elements\n",
+                                     static_cast<unsigned long long>(sent),
+                                     static_cast<unsigned long long>(count));
+                    });
+                }
                 static std::once_flag reported_codec;
                 std::call_once(reported_codec, [=] {
                     std::fprintf(stderr, "[ix-codec] active %llu/%llu BF16 elements\n",
