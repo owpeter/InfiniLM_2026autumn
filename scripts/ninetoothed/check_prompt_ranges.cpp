@@ -81,6 +81,12 @@ int main() {
                         if (expert >= 0) assert(start * 64 + expert * 131072 + offset * 64
                                                 == (expert * 2048 + col) * 64);
                         assert(start + i / 10 * 2048 + offset == i / 10 * 2048 + col);
+                        Count plane = col / 1024;
+                        Count row = i / 10;
+                        Count wire = (plane * n + row) * 1024 + offset;
+                        assert(wire < Count(n) * 2048);
+                        assert((wire / 1024) % n == row);
+                        assert((wire / (n * 1024)) * 1024 + wire % 1024 == Count(col));
                     }
                 }
             }

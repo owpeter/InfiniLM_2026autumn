@@ -32,3 +32,13 @@ struct WideLayout {
     constexpr Count elements() const { return 2 * metadata + rows * (64 + 1024); }
 };
 }
+
+// Optional synchronous consumer. It must enqueue all reads of the current
+// projected plane on the producer stream before returning. Positions and
+// projected storage are borrowed, and the next down tile reuses the latter.
+using IxPromptPlane = int (*)(void* context, void* stream, unsigned plane,
+                              std::uint64_t padded, const void* positions, const void* projected);
+
+extern "C" int ix_visit_prompt_planes(int device, void* stream, std::uint64_t tokens,
+        const void* hidden, const void* w13, const void* w2, const void* scores,
+        const void* ids, void* scratch, IxPromptPlane consume, void* context);
