@@ -29,6 +29,8 @@ with open('peer_tiles.inc', 'x') as f:
 PY
 flags=()
 case "${IX_PEER_TRANSPORT:-volatile}" in
+    pair-scatter) flags=(-DIX_PEER_TRAP -DIX_PEER_SCATTER -DIX_PEER_COLUMNS -DIX_PEER_PAIRS -DIX_PEER_PAIR_COLUMNS);;
+    pair-warp) flags=(-DIX_PEER_TRAP -DIX_PEER_SCATTER -DIX_PEER_COLUMNS -DIX_PEER_WARP_RUNS -DIX_PEER_PAIRS);;
     volatile) ;;
     volatile-trap) flags=(-DIX_PEER_TRAP);;
     warp-scatter-trap) flags=(-DIX_PEER_TRAP -DIX_PEER_SCATTER -DIX_PEER_COLUMNS -DIX_PEER_WARP_RUNS);;
@@ -54,5 +56,5 @@ for symbol in ix_peer_create ix_peer_sum ix_peer_release; do
     grep -E " T $symbol$" symbols.txt
 done
 test "$(grep -Ec ' T launch_sum8_[0-9]+_[0-9]+$' symbols.txt)" = 6
-sha256sum "$aot/manifest.json" "$here/ix_peer.cu" "$inc/nt_ix_peer.h" transport.txt libinfinilm_nt_peer.so > built.sha256
+sha256sum "$aot/manifest.json" "$here/ix_peer.cu" "$here/ix_pair_bits.h" "$inc/nt_ix_peer.h" transport.txt libinfinilm_nt_peer.so > built.sha256
 cat built.sha256

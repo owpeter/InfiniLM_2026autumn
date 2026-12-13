@@ -226,6 +226,59 @@ int transport(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint16_
 }
 #endif
 
+#if defined(IX_PEER_PAIRS)
+#include "ix_pair_bits.h"
+template<int Stripes, Phase phase>
+__global__ void pairs(Mailboxes peers, int rank, const std::uint16_t *src, unsigned int seq,
+                      std::uint16_t *output) {
+    constexpr int width = phase == Phase::Full ? 2048 : 256;
+    constexpr int stride = phase == Phase::Gather ? width : 2048;
+    constexpr int offset = phase == Phase::Gather ? 8192 : 0;
+    constexpr int height = phase == Phase::Full ? 1 : 16 / Stripes;
+    constexpr int pitch = phase == Phase::Full ? width / 2 : Stripes * width / 2;
+    static_assert(pitch * (1 + 2 * height) <= 8192);
+    static_assert(offset + 8192 <= capacity);
+    const int other = rank ^ (static_cast<int>(blockIdx.x) / Stripes);
+    const int first = (static_cast<int>(blockIdx.x) % Stripes) * lanes + static_cast<int>(threadIdx.x);
+    auto &local = peers.buffer[rank][seq & 1u];
+    auto &peer = peers.buffer[other][seq & 1u];
+    const auto *input = src + (phase == Phase::Scatter ? other * width : 0);
+    for (int item = first; item < pitch; item += Stripes * lanes) {
+        const int row = item / (width / 2) * height;
+        const int col = item % (width / 2) * 2;
+        unsigned int values[height];
+#pragma unroll
+        for (int i = 0; i < height; ++i) {
+            const int at = (row + i) * stride + col;
+            values[i] = static_cast<unsigned int>(input[at]) | (static_cast<unsigned int>(input[at + 1]) << 16);
+        }
+        if (other != rank) {
+            pair_bits::send(&peer.words[rank][offset + item], pitch, values);
+            pair_bits::receive(&local.words[other][offset + item], pitch, values);
+        }
+#pragma unroll
+        for (int i = 0; i < height; ++i) {
+            auto *dst = phase == Phase::Gather ? output + (row + i) * 2048 + other * width + col
+                                               : local.data[other] + (row + i) * width + col;
+            dst[0] = static_cast<std::uint16_t>(values[i]);
+            dst[1] = static_cast<std::uint16_t>(values[i] >> 16);
+        }
+    }
+}
+
+template<Phase phase>
+int pair_transfer(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint16_t *x,
+                  unsigned int epoch, int stripes, std::uint16_t *out) {
+    switch (stripes) {
+        case 1: pairs<1, phase><<<ranks, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
+        case 2: pairs<2, phase><<<ranks * 2, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
+        case 4: pairs<4, phase><<<ranks * 4, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
+        default: pairs<8, phase><<<ranks * 8, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+#endif
+
 void dispose(Group *g) {
     if (!g) return;
     int prev = -1;
@@ -313,13 +366,22 @@ extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t co
 #ifdef IX_PEER_SCATTER
         constexpr int chunk = capacity / ranks;
         auto *middle = g->boxes.buffer[rank][epoch & 1u].reduced;
+#ifdef IX_PEER_PAIR_COLUMNS
+        int rc = pair_transfer<Phase::Scatter>(g->boxes, rank, s, x, epoch, stripes, nullptr);
+#else
         int rc = transport<Phase::Scatter>(g->boxes, rank, s, x, epoch, stripes, nullptr);
+#endif
         if (rc) return rc;
         std::uint64_t shape[]{ranks, chunk}, output[]{chunk};
         rc = kernels[variant](stream, {base, shape, strides}, {middle, output, flat});
         if (rc) return rc;
+#ifdef IX_PEER_PAIR_COLUMNS
+        return pair_transfer<Phase::Gather>(g->boxes, rank, s, middle, epoch, stripes,
+                                            static_cast<std::uint16_t *>(dst));
+#else
         return transport<Phase::Gather>(g->boxes, rank, s, middle, epoch, stripes,
                                         static_cast<std::uint16_t *>(dst));
+#endif
 #else
         int rc = transport<Phase::Full>(g->boxes, rank, s, x, epoch, stripes, nullptr);
         if (rc) return rc;
@@ -343,7 +405,13 @@ extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t co
         return exchange<Phase::Gather>(g->boxes, rank, s, local, chunk, epoch, stripes, y);
     }
 #endif
+#ifdef IX_PEER_PAIRS
+    const int rc = count == 2048
+        ? pair_transfer<Phase::Full>(g->boxes, rank, s, x, epoch, stripes, nullptr)
+        : exchange<Phase::Full>(g->boxes, rank, s, x, static_cast<int>(count), epoch, stripes, nullptr);
+#else
     int rc = exchange<Phase::Full>(g->boxes, rank, s, x, static_cast<int>(count), epoch, stripes, nullptr);
+#endif
     if (rc) return rc;
     std::uint64_t shape[]{ranks, count}, output[]{count};
     return kernels[variant](stream, {base, shape, strides}, {dst, output, flat});
