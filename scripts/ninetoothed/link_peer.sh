@@ -27,7 +27,16 @@ with open('peer_tiles.inc', 'x') as f:
         print('    launch_' + n + ',', file=f)
     print('};', file=f)
 PY
-"$sdk/bin/clang++" -std=c++17 -O3 -fPIC -x ivcore --cuda-gpu-arch=ivcore11 --cuda-path="$sdk" \
+flags=()
+case "${IX_PEER_TRANSPORT:-volatile}" in
+    volatile) ;;
+    volatile-trap) flags=(-DIX_PEER_TRAP);;
+    bypass) flags=(-DIX_PEER_COREX);;
+    bypass-trap) flags=(-DIX_PEER_COREX -DIX_PEER_TRAP);;
+    *) echo "Unrecognized CoreX transport" >&2; exit 2 ;;
+esac
+printf '%s\n' "${IX_PEER_TRANSPORT:-volatile}" > transport.txt
+"$sdk/bin/clang++" "${flags[@]}" -std=c++17 -O3 -fPIC -x ivcore --cuda-gpu-arch=ivcore11 --cuda-path="$sdk" \
     -I"$out" -I"$inc" -I"$sdk/include" \
     -c "$here/ix_peer.cu" -o peer.o
 test -s peer.o
@@ -40,5 +49,5 @@ for symbol in ix_peer_create ix_peer_sum ix_peer_release; do
     grep -E " T $symbol$" symbols.txt
 done
 test "$(grep -Ec ' T launch_sum8_[0-9]+_[0-9]+$' symbols.txt)" = 6
-sha256sum "$aot/manifest.json" "$here/ix_peer.cu" "$inc/nt_ix_peer.h" libinfinilm_nt_peer.so > built.sha256
+sha256sum "$aot/manifest.json" "$here/ix_peer.cu" "$inc/nt_ix_peer.h" transport.txt libinfinilm_nt_peer.so > built.sha256
 cat built.sha256

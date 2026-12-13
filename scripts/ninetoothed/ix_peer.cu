@@ -10,6 +10,9 @@
 #include <cstdint>
 #include <new>
 #include "peer_tiles.inc"
+#if defined(IX_PEER_COREX)
+#include <device/corex_tools.cuh>
+#endif
 
 namespace {
 constexpr int ranks = 8;
@@ -57,20 +60,49 @@ __global__ void publish(Mailboxes peers, int rank, const std::uint16_t *input, i
     // Never infer completion from a separate flag or from a neighbouring
     // word. Clear every consumed word so shorter batches and tag wrap are safe.
     const auto tag = (seq % 65535u + 1u) << 16;
+#if defined(IX_PEER_COREX)
+    // The CoreX descriptors carry the warp-uniform base, the byte offset varies
+    // by lane. Do not reuse a waiting lane's cached copy of a receive word.
+    auto send = __build_desc(readfirstlane(const_cast<std::uint32_t *>(&dest.words[rank][0])));
+    auto recv = __build_desc(readfirstlane(const_cast<std::uint32_t *>(&local.words[other][0])));
+    typeTraits<4> access;
+    for (int i = first; i < n; i += Stripes * lanes) {
+        unsigned int payload = tag | static_cast<unsigned int>(input[i]);
+        access.vStore<storeCG>(payload, send, i * 4, 0);
+    }
+#else
     for (int i = first; i < n; i += Stripes * lanes)
         dest.words[rank][i] = tag | static_cast<unsigned int>(input[i]);
+#endif
     for (int i = first; i < n; i += Stripes * lanes) {
         unsigned int loops = 0;
+#if defined(IX_PEER_COREX)
+        auto word = access.vFetch<loadCV>(recv, i * 4, 0);
+#else
         auto word = local.words[other][i];
+#endif
         while ((word & 0xffff0000u) != tag) {
             if (++loops == (1u << 27)) {
+#ifdef IX_PEER_TRAP
+                __builtin_trap();
+#else
                 assert(false && "BI-V150 peer rendezvous timed out");
+#endif
                 return;
             }
+#if defined(IX_PEER_COREX)
+            word = access.vFetch<loadCV>(recv, i * 4, 0);
+#else
             word = local.words[other][i];
+#endif
         }
         local.data[other][i] = static_cast<std::uint16_t>(word);
+#if defined(IX_PEER_COREX)
+        unsigned int zero = 0;
+        access.vStore<storeCG>(zero, recv, i * 4, 0);
+#else
         local.words[other][i] = 0;
+#endif
     }
 }
 
