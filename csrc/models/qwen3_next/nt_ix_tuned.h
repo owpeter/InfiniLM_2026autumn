@@ -1,0 +1,18 @@
+#pragma once
+
+#include <cstdint>
+
+// Optional private AOT dispatch. It is legal to link an empty table.
+// Values returned by the size queries are FP32 element counts or zero.
+extern "C" {
+int ix_addnorm(void *stream, std::uint64_t tokens, float eps, void *x, void *residual, const void *weight);
+std::uint64_t ix_sliced_size(std::uint64_t d, std::uint64_t k);
+int ix_sliced(void *stream, std::uint64_t d, std::uint64_t k, const void *x, const void *w,
+              void *scratch, void *out);
+
+std::uint64_t ix_staged_size(std::uint64_t batch, std::uint64_t tokens);
+int ix_staged(void *stream, std::uint64_t batch, std::uint64_t tokens, std::uint64_t slots,
+              const void *q, const void *k, const void *v, const void *g, const void *beta,
+              void *state, const void *offsets, const void *start, const void *end,
+              void *scratch, void *out, void *final);
+}

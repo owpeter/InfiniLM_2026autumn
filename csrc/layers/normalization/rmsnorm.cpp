@@ -3,6 +3,9 @@
 #include "../../weights/weights.hpp"
 #include "checks.hpp"
 #include "runtime/runtime.hpp"
+#ifdef INFINILM_NT_IX_TUNED
+#include "../../models/qwen3_next/nt_ix_tuned.h"
+#endif
 #include <cmath>
 #include <exception>
 #include <stdexcept>
@@ -63,6 +66,24 @@ void RMSNorm::forward_inplace(Runtime &runtime, Tensor &x, Tensor &residual) con
             const Tensor weight = weight_.tensor();
             const float epsilon = static_cast<float>(eps_);
             infinilm::layers::check_add_rms_norm(runtime, x, residual, x, residual, weight);
+#ifdef INFINILM_NT_IX_TUNED
+            if (device_.type() == Device::Type::kIluvatar && normalized_shape_ == 2048
+                && !runtime.isGraphRecording()
+                && runtime.graphCaptureState() == infinilm::execution::graph::GraphManager::CaptureState::kInactive
+                && x->dtype() == DataType::kBFloat16 && residual->dtype() == x->dtype()
+                && weight->dtype() == x->dtype() && weight->numel() == 2048
+                && x->is_contiguous() && residual->is_contiguous() && weight->is_contiguous()
+                && x->ndim() && x->size(x->ndim() - 1) == 2048 && x->shape() == residual->shape()
+                && x->data() != residual->data()) {
+                const int rc = ix_addnorm(runtime.stream(), x->numel() / 2048, epsilon,
+                                          x->data(), residual->data(), weight->data());
+                if (rc < 0) throw std::runtime_error("NineToothed residual RMSNorm failed");
+                if (!rc) {
+                    INFINILM_TRACE_OP(NineToothedAddRMSNorm, x);
+                    return;
+                }
+            }
+#endif
             const std::optional<Tensor> ops_weight{weight};
             infinilm::execution::submit<infini::ops::FusedAddRmsNorm>(runtime,
                                                                       infinilm::execution::implicit_config<infini::ops::FusedAddRmsNorm>(

@@ -72,7 +72,12 @@ static int project(void *stream, Count n, const void *x, const void *gate,
         // for up to eight FP32 partials per column, with no extra allocations.
         static_assert(ix5_split_count * 128 * sizeof(float) <= 2048 * sizeof(std::uint16_t));
         auto partials = view(base + pairs * 128, ix5_split_count, pairs, 128);
+#ifdef INFINILM_IX_WIDE_GATE
+        static_assert(ix5_split_count == 8);
+        rc = ix5_widegate(stream, hidden, w13, plan, members, partials, view(anchor, pairs * 16));
+#else
         rc = ix5_sgate(stream, hidden, w13, plan, members, partials, view(anchor, pairs * 32));
+#endif
         if (rc) return rc;
         rc = ix5_sact(stream, partials, plan, act);
 #else
@@ -81,8 +86,13 @@ static int project(void *stream, Count n, const void *x, const void *gate,
         rc = ix5_activate(stream, gated, act);
 #endif
         if (rc) return rc;
+#ifdef INFINILM_IX_WIDE_DOWN
+        rc = ix5_widedown(stream, act, w2, plan, members, projected,
+                          view(anchor, pairs * (2048 / ix5_widedown_width)));
+#else
         rc = ix5_down(stream, act, w2, plan, members, projected,
                       view(anchor, pairs * (2048 / ix5_down_width)));
+#endif
     } else {
         rc = launch_ix_g4k256w1f(stream, hidden, w13, route, gated);
         if (rc) return rc;
@@ -250,5 +260,61 @@ extern "C" int ix_compressed_sum(void *stream, Count count, const void *src, voi
     }
     if (reduce(ctx, payload, temporary, *sent, 0)) return -8;
     return ix5_decode(stream, wire, table, view(dst, 16, blocks, width)) ? -9 : 0;
+}
+#endif
+
+#ifdef INFINILM_IX_TUNED_LINKED
+#include "nt_ix_tuned.h"
+
+extern "C" int ix_addnorm(void *stream, Count tokens, float eps, void *x, void *residual, const void *weight) {
+    auto fn = norm_fn(tokens);
+    if (!fn) return 1;
+    if (!x || !residual || !weight || x == residual || x == weight || residual == weight) return -1;
+    double e = eps;
+    auto hidden = view(x, tokens, 2048);
+    return fn(stream, hidden, view(residual, tokens, 2048), view(weight, 2048),
+              view(&e, 1), hidden) ? -1 : 0;
+}
+
+extern "C" Count ix_sliced_size(Count d, Count k) {
+    return sliced_fn(d, k).parts * 16 * d;
+}
+
+extern "C" int ix_sliced(void *stream, Count d, Count k, const void *x, const void *w,
+                          void *scratch, void *out) {
+    auto fn = sliced_fn(d, k);
+    if (!fn.parts) return 1;
+    if (!x || !w || !scratch || !out || out == x || out == w || scratch == out) return -1;
+    auto p = view(scratch, fn.parts, 16, d);
+    if (fn.mm(stream, view(x, 16, k), view(w, d, k), p)) return -2;
+    return fn.sum(stream, p, view(out, 16, d)) ? -3 : 0;
+}
+
+extern "C" Count ix_staged_size(Count batch, Count tokens) {
+    return staged_fn(batch, tokens).prep ? 516 * tokens : 0;
+}
+
+extern "C" int ix_staged(void *stream, Count batch, Count tokens, Count slots,
+                          const void *q, const void *k, const void *v, const void *g, const void *beta,
+                          void *state, const void *offsets, const void *start, const void *end,
+                          void *scratch, void *out, void *final) {
+    auto fn = staged_fn(batch, tokens);
+    if (!fn.prep) return 1;
+    if (!slots || !q || !k || !v || !g || !beta || !state || !offsets || !start || !end ||
+        !scratch || !out || !final || state == final) return -1;
+    auto *buffer = static_cast<float *>(scratch);
+    auto qn = view(buffer, tokens, 2, 128);
+    auto kn = view(buffer + tokens * 256, tokens, 2, 128);
+    auto decay = view(buffer + tokens * 512, tokens, 4);
+    // The three views borrow the 1024-wide post-convolution tensor.
+    auto raw_q = view(q, 1, tokens, 2, 128);
+    auto raw_k = view(k, 1, tokens, 2, 128);
+    auto raw_v = view(v, 1, tokens, 4, 128);
+    raw_q.stride[0] = raw_k.stride[0] = raw_v.stride[0] = tokens * 1024;
+    raw_q.stride[1] = raw_k.stride[1] = raw_v.stride[1] = 1024;
+    if (fn.prep(stream, raw_q, raw_k, view(g, 1, tokens, 4), decay, kn, qn)) return -2;
+    return fn.scan(stream, qn, kn, raw_v, decay, view(beta, 1, tokens, 4), view(state, slots, 4, 128, 128),
+                   view(offsets, batch + 1), view(start, batch), view(end, batch),
+                   view(out, 1, tokens, 4, 128), view(final, batch, 4, 128, 128)) ? -3 : 0;
 }
 #endif

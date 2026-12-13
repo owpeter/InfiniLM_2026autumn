@@ -4,6 +4,9 @@
 #ifdef INFINILM_NT_IX_SMALL
 #include "../../models/qwen3_next/nt_ix_small.h"
 #endif
+#ifdef INFINILM_NT_IX_TUNED
+#include "../../models/qwen3_next/nt_ix_tuned.h"
+#endif
 #include <base/fill.h>
 #include <base/gemm.h>
 #include <base/matmul_weight_nz.h>
@@ -74,6 +77,20 @@ inline infinilm::runtime::Tensor dense_projection(
             && weight->dtype() == dtype && input->is_contiguous() && weight->is_contiguous()
             && weight->size(1) > 0 && input->size(input->ndim() - 1) == weight->size(1)) {
             const auto rows = input->numel() / weight->size(1);
+#ifdef INFINILM_NT_IX_TUNED
+            if (rows == 16) {
+                const auto d = weight->size(0), k = weight->size(1);
+                const auto count = ix_sliced_size(d, k);
+                if (count) {
+                    auto tmp = infinilm::runtime::Tensor::empty(runtime, {count}, infinilm::runtime::DataType::kFloat32);
+                    if (ix_sliced(runtime.stream(), d, k, input->data(), weight->data(), tmp->data(), output->data())) {
+                        throw std::runtime_error("NineToothed split projection failed");
+                    }
+                    INFINILM_TRACE_OP(NineToothedSlicedProjection, output);
+                    return output;
+                }
+            }
+#endif
             if (rows == 1 || rows == 16) {
                 const int rc = ix_dense(runtime.stream(), rows, weight->size(0), weight->size(1),
                                         input->data(), weight->data(), output->data());

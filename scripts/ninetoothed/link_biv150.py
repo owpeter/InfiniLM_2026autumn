@@ -86,6 +86,8 @@ def main():
     p.add_argument("--codec", type=Path, help="Verified compression probe or explicit tile schedule")
     p.add_argument("--heads", type=Path, help="Successful measure_heads.py log with selected launches")
     p.add_argument("--small", type=Path, help="Explicitly selected small GEMM winners")
+    p.add_argument("--profiles", nargs="*", type=Path,
+                   help="Verified split, scan, RMSNorm and wider expert logs. No paths links a fallback table.")
     p.add_argument("--jobs", type=int, default=4)
     args = p.parse_args()
     out = args.out.resolve()
@@ -130,6 +132,7 @@ def main():
         if not result.get("complete") or set(result["schedule"]) != {"qk", "attngate", "select", "finish"}:
             raise ValueError("incomplete head probe")
         heads = result["schedule"]
+    tuned = None
     sources = []
     with (out / "ix5_bindings.h").open("x") as header:
         for kind, settings in variants.items():
@@ -175,6 +178,10 @@ def main():
                 raise ValueError("incompatible vocabulary partials")
             print("constexpr int ix5_logits_width =", width, ";", file=header)
             print("#define INFINILM_IX_HEADS_LINKED 1", file=header)
+        if args.profiles is not None:
+            from biv150_tuning import emit_tuning, read_profiles
+            tuned = read_profiles(args.profiles, available)
+            emit_tuning(header, tuned, available, sources, split)
     root = Path(__file__).resolve().parents[2]
     sources.append(Path(__file__).with_name("biv150_bridge.cpp").resolve())
     cxx = os.environ.get("CXX", "g++")
@@ -195,7 +202,7 @@ def main():
                     "-L" + str(sdk / "lib64"), "-l:libcuda.so.1", "-lcudart", "-Wl,-z,defs",
                     "-Wl,-rpath,$ORIGIN", "-Wl,-soname," + lib.name, "-o", str(lib)], check=True)
     manifest = {"tiles": variants, "small": small, "heads": heads, "split": split,
-                "codec": codec, "sources": {s.name: digest(s) for s in sources},
+                "codec": codec, "tuned": tuned, "sources": {s.name: digest(s) for s in sources},
                 "experts": digest(args.base / "libinfinilm_nt_experts.so"), "library": digest(lib)}
     (out / "link.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(lib, digest(lib))

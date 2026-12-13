@@ -1,3 +1,6 @@
+#ifdef INFINILM_NT_IX_TUNED
+#include "nt_ix_tuned.h"
+#endif
 #ifdef INFINILM_NT_IX_HEADS
 #include "nt_ix_heads.h"
 #endif
@@ -526,15 +529,53 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
                 throw std::invalid_argument("chunk delta Runtime/tensor device mismatch");
             }
         }
-        const std::optional<infinilm::runtime::Tensor> no_chunk_final_state;
-        infinilm::execution::submit<infini::ops::ChunkGatedDeltaRule>(
-            runtime, infinilm::execution::RecordingPolicy::HostOnly,
-            infini::ops::ChunkGatedDeltaRule::DefaultConfig(runtime.device().type()),
-            q_delta, k_delta, v_delta, g, beta, ssm_state,
-            std::optional<infinilm::runtime::Tensor>{chunk_offsets},
-            std::optional<infinilm::runtime::Tensor>{chunk_initial},
-            std::optional<infinilm::runtime::Tensor>{chunk_final},
-            delta_out, no_chunk_final_state, true, size_t{64});
+#ifdef INFINILM_NT_IX_TUNED
+        const auto staged = [&] {
+            using namespace infinilm::runtime;
+            if (runtime.device().type() != Device::Type::kIluvatar || runtime.isGraphRecording()
+                || runtime.graphCaptureState() != infinilm::execution::graph::GraphManager::CaptureState::kInactive
+                || batch_size != 1 || local_num_key_heads_ != 2 || local_num_value_heads_ != 4
+                || key_head_dim_ != 128 || value_head_dim_ != 128) return false;
+            const auto n = chunk_offsets->numel() - 1;
+            const auto scratch = ix_staged_size(n, seq_len);
+            if (!scratch) return false;
+            const auto raw = [&](const Tensor &t) {
+                return t->dtype() == DataType::kBFloat16 && t->stride(1) == 1024
+                       && t->stride(2) == 128 && t->stride(3) == 1;
+            };
+            const auto indices = [](const Tensor &t, size_t count) {
+                return t->dtype() == DataType::kInt32 && t->ndim() == 1 && t->numel() == count
+                       && t->is_contiguous();
+            };
+            if (!raw(q_delta) || !raw(k_delta) || !raw(v_delta)
+                || !indices(chunk_offsets, n + 1) || !indices(chunk_initial, n) || !indices(chunk_final, n)
+                || !g->is_contiguous() || !beta->is_contiguous()
+                || !ssm_state->is_contiguous() || ssm_state->dtype() != DataType::kBFloat16
+                || ssm_state->ndim() != 4 || !ssm_state->size(0) || ssm_state->size(1) != 4
+                || ssm_state->size(2) != 128 || ssm_state->size(3) != 128) return false;
+            auto tmp = Tensor::empty(runtime, {scratch}, DataType::kFloat32);
+            auto last = Tensor::empty(runtime, {n, 4, 128, 128}, DataType::kBFloat16);
+            if (ix_staged(runtime.stream(), n, seq_len, ssm_state->size(0),
+                          q_delta->data(), k_delta->data(), v_delta->data(), g->data(), beta->data(),
+                          ssm_state->data(), chunk_offsets->data(), chunk_initial->data(), chunk_final->data(),
+                          tmp->data(), delta_out->data(), last->data())) {
+                throw std::runtime_error("NineToothed staged DeltaNet failed");
+            }
+            return true;
+        }();
+        if (!staged)
+#endif
+        {
+            const std::optional<infinilm::runtime::Tensor> no_chunk_final_state;
+            infinilm::execution::submit<infini::ops::ChunkGatedDeltaRule>(
+                runtime, infinilm::execution::RecordingPolicy::HostOnly,
+                infini::ops::ChunkGatedDeltaRule::DefaultConfig(runtime.device().type()),
+                q_delta, k_delta, v_delta, g, beta, ssm_state,
+                std::optional<infinilm::runtime::Tensor>{chunk_offsets},
+                std::optional<infinilm::runtime::Tensor>{chunk_initial},
+                std::optional<infinilm::runtime::Tensor>{chunk_final},
+                delta_out, no_chunk_final_state, true, size_t{64});
+        }
         INFINILM_TRACE_OP(ChunkGatedDeltaRule, delta_out);
         delta_out = delta_out->as_strided(
             {seq_len, local_num_value_heads_, value_head_dim_},
