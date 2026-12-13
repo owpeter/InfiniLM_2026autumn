@@ -199,3 +199,56 @@ extern "C" int ix_gated(void *stream, Count rows, float eps, const void *delta, 
                                            view(weight, 128), view(&scalar, 1), view(out, rows, 128));
 }
 #endif
+
+#ifdef INFINILM_IX_CODEC_LINKED
+#include "nt_ix_codec.h"
+#include <cuda_runtime_api.h>
+#include <vector>
+
+extern "C" int ix_compressed_sum(void *stream, Count count, const void *src, void *dst,
+                                  void *temporary, void *metadata, IxReduce reduce,
+                                  void *ctx, Count *sent) {
+    constexpr Count width = ix5_codec_width;
+    static_assert(width >= 32 && width <= 256 && 1024 % width == 0);
+    if (!src || !dst || !temporary || !metadata || !sent || !reduce || !count ||
+        count > 16384 * 2048 || count % (16 * 2048) != 0) return -1;
+    const Count blocks = count / (32 * width);
+    auto *map = static_cast<std::int32_t *>(metadata);
+    auto raw = view(src, 16, blocks, width);
+    auto table = view(map, blocks);
+    if (ix5_diff(stream, raw, table)) return -2;
+    if (reduce(ctx, map, map, blocks, 1)) return -3;
+
+    // Every rank decides from the same summed flags before submitting the
+    // next collective. No rank-local fallback is allowed after submission.
+    auto native = static_cast<cudaStream_t>(stream);
+    thread_local std::vector<std::int32_t> host;
+    host.resize(blocks);
+    const auto bytes = blocks * sizeof(*map);
+    if (cudaMemcpyAsync(host.data(), map, bytes, cudaMemcpyDeviceToHost, native) != cudaSuccess ||
+        cudaStreamSynchronize(native) != cudaSuccess) return -4;
+    Count dense = 0;
+    for (auto &entry : host) {
+        if (entry < 0 || entry > 8) return -5;
+        const bool full = entry != 0;
+        entry = static_cast<std::int32_t>(2 * dense + full);
+        dense += full;
+    }
+    *sent = count;
+    if (4 * dense >= 3 * blocks) return 1;
+    const Count vectors = blocks + 15 * dense;
+    *sent = 2 * vectors * width;
+    auto wire = view(temporary, vectors, width);
+    const void *payload = src;
+    if (dense) {
+        // For all-short data the summed flags already form a zero map,
+        // and the first stripe itself is a contiguous payload.
+        if (cudaMemcpyAsync(map, host.data(), bytes, cudaMemcpyHostToDevice, native) != cudaSuccess ||
+            cudaStreamSynchronize(native) != cudaSuccess) return -6;
+        if (ix5_encode(stream, raw, table, wire, view(map + blocks, blocks))) return -7;
+        payload = temporary;
+    }
+    if (reduce(ctx, payload, temporary, *sent, 0)) return -8;
+    return ix5_decode(stream, wire, table, view(dst, 16, blocks, width)) ? -9 : 0;
+}
+#endif

@@ -83,6 +83,7 @@ def main():
     p.add_argument("--headers", type=Path, nargs="+", required=True)
     p.add_argument("--tiles", type=Path, help="JSON map from operation to tile_warps")
     p.add_argument("--split", type=Path, help="Complete matched-expert gate timing log")
+    p.add_argument("--codec", type=Path, help="Verified compression probe or explicit tile schedule")
     p.add_argument("--heads", type=Path, help="Successful measure_heads.py log with selected launches")
     p.add_argument("--small", type=Path, help="Explicitly selected small GEMM winners")
     p.add_argument("--jobs", type=int, default=4)
@@ -111,6 +112,18 @@ def main():
         if n not in (2, 4, 8):
             raise ValueError(name)
         split = dict(sgate=name, sact=f"ix5_sact_{n * 10000}_1")
+    codec = {}
+    if args.codec:
+        result = json.loads(args.codec.read_text().strip().splitlines()[-1])
+        codec = result["schedule"]
+        if set(codec) != {"diff", "encode", "decode"}:
+            raise ValueError("incomplete codec schedule")
+        width = int(codec["diff"].split("_")[2])
+        if width not in (32, 64, 128, 256):
+            raise ValueError("invalid block length")
+        for kind, name in codec.items():
+            if not name.startswith(f"ix5_{kind}_{width}_"):
+                raise ValueError("incompatible block layouts")
     heads = {}
     if args.heads:
         result = json.loads(args.heads.read_text().splitlines()[-1])
@@ -139,6 +152,16 @@ def main():
                 print(f'constexpr auto ix5_{kind} = launch_{name};', file=header)
             print("constexpr int ix5_split_count =", n, ";", file=header)
             print("#define INFINILM_IX_SPLIT_GATE 1", file=header)
+        if codec:
+            for kind, name in sorted(codec.items()):
+                d, sha = available[name]
+                if digest(d / "probe.so") != sha:
+                    raise ValueError(name)
+                sources.extend(sorted(f for f in d.glob("*.cpp") if not f.name.endswith(".tmp.cpp")))
+                print(f'#include "{d / (name + ".h")}"', file=header)
+                print(f'constexpr auto ix5_{kind} = launch_{name};', file=header)
+            print("constexpr int ix5_codec_width =", int(codec["diff"].split("_")[2]), ";", file=header)
+            print("#define INFINILM_IX_CODEC_LINKED 1", file=header)
         if heads:
             for kind, name in sorted(heads.items()):
                 d, sha = available[name]
@@ -171,7 +194,8 @@ def main():
     subprocess.run([cxx, "-shared", "-fPIC", *objects, "-L" + str(args.base), "-linfinilm_nt_experts",
                     "-L" + str(sdk / "lib64"), "-l:libcuda.so.1", "-lcudart", "-Wl,-z,defs",
                     "-Wl,-rpath,$ORIGIN", "-Wl,-soname," + lib.name, "-o", str(lib)], check=True)
-    manifest = {"tiles": variants, "small": small, "heads": heads, "split": split, "sources": {s.name: digest(s) for s in sources},
+    manifest = {"tiles": variants, "small": small, "heads": heads, "split": split,
+                "codec": codec, "sources": {s.name: digest(s) for s in sources},
                 "experts": digest(args.base / "libinfinilm_nt_experts.so"), "library": digest(lib)}
     (out / "link.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(lib, digest(lib))

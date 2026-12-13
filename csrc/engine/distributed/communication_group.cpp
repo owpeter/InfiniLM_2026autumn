@@ -1,6 +1,9 @@
 #include "communication_group.hpp"
 #ifdef INFINILM_NT_IX_SMALL
 #include "models/qwen3_next/nt_ix_small.h"
+#ifdef INFINILM_NT_IX_CODEC
+#include "models/qwen3_next/nt_ix_codec.h"
+#endif
 #include <cstdio>
 #endif
 #ifdef INFINILM_NT_IX_PEER
@@ -216,6 +219,30 @@ void releasePeers(const std::vector<infinicclComm_t> &comms) {
     }
 }
 
+#ifdef INFINILM_NT_IX_CODEC
+bool useCompressed(infinicclComm_t comm) {
+    static const bool enabled = [] {
+        const auto *p = std::getenv("INFINILM_IX_CODEC");
+        return p && std::string(p) == "1";
+    }();
+    if (!enabled) return false;
+    auto &ctx = peerState();
+    std::shared_lock<std::shared_mutex> lock(ctx.mutex);
+    return ctx.context && std::find(ctx.comm.begin(), ctx.comm.end(), comm) != ctx.comm.end();
+}
+
+struct SumContext {
+    infinicclComm_t comm;
+    void *stream;
+};
+
+int reducePayload(void *ctx, const void *src, void *dst, std::uint64_t count, int flags) {
+    auto *sum = static_cast<SumContext *>(ctx);
+    return infinicclAllReduce(src, dst, count, flags ? infinicclInt32 : infinicclBFloat16,
+                              infinicclSum, sum->comm, sum->stream) != infinicclSuccess;
+}
+#endif
+
 bool submitPeers(Runtime &runtime, Tensor output, const Tensor &input, infinicclComm_t communicator) {
     const auto count = input->numel();
     if ((count != 2048 && count != 32768) || input->ndim() < 2
@@ -420,7 +447,30 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
         const auto rows = count / 2048;
         auto packed = Tensor::empty(runtime, {32, rows, 64}, input->dtype());
         auto *tmp = packed->data();
+#ifdef INFINILM_NT_IX_CODEC
+        // The extra metadata exchange pays for itself only for large
+        // unrecorded TP8 sums. Dense inputs retain the ordered layout.
+        auto metadata = rows >= 4096 && useCompressed(communicator)
+                            ? Tensor::empty(runtime, {count / 512}, infinilm::runtime::DataType::kInt32)
+                            : Tensor{};
+#endif
         submitNow(runtime, output, input, [=](const void *src, void *dst, void *stream) {
+#ifdef INFINILM_NT_IX_CODEC
+            if (metadata) {
+                SumContext ctx{communicator, stream};
+                std::uint64_t sent = 0;
+                int status = ix_compressed_sum(stream, count, src, dst, tmp, metadata->data(),
+                                               reducePayload, &ctx, &sent);
+                if (status < 0) std::_Exit(86);
+                static std::once_flag reported_codec;
+                std::call_once(reported_codec, [=] {
+                    std::fprintf(stderr, "[ix-codec] active %llu/%llu BF16 elements\n",
+                                 static_cast<unsigned long long>(sent),
+                                 static_cast<unsigned long long>(count));
+                });
+                if (status == 0) return infinicclSuccess;
+            }
+#endif
             if (ix_layout(stream, rows, src, tmp, 0)) std::_Exit(86);
             const auto rc = infinicclAllReduce(tmp, tmp, count, dtype, op, communicator, stream);
             if (rc == infinicclSuccess && ix_layout(stream, rows, tmp, dst, 1)) std::_Exit(86);
