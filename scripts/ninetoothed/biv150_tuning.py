@@ -3,6 +3,8 @@ import hashlib
 import json
 import re
 
+from biv150_intervals import intervals, select_intervals
+
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -15,7 +17,13 @@ def read_profiles(paths, available):
         if not records or not records[-1].get("complete"):
             raise ValueError(f"missing validation summary in {path}")
         report = records[-1]
-        if "choices" in records[0] and "probes" in report:
+        if "interval" in records[0]:
+            group = records[0]["interval"]
+            identity = records[0]["probes"]
+            choices = select_intervals(group, records[1:-1])
+            if report["schedule"] != choices:
+                raise ValueError("unverified length interval")
+        elif "choices" in records[0] and "probes" in report:
             group, choices = "vocab", {}
             identity = report["probes"]
             if set(report["schedule"]) != {"1", "3", "16"}:
@@ -105,7 +113,7 @@ def emit_tuning(header, schedules, available, sources, split):
             bound.add(name)
         return int(fields[2])
 
-    if set(schedules) - {"wide", "sliced", "staged", "addnorm", "vocab"}:
+    if set(schedules) - {"wide", "sliced", "staged", "addnorm", "vocab", "norm_range", "stage_range"}:
         raise ValueError("unknown tuning group")
     for op, name in sorted(schedules.get("wide", {}).items()):
         if op not in ("gate", "down"):
@@ -121,8 +129,8 @@ def emit_tuning(header, schedules, available, sources, split):
         emit(f"constexpr auto ix5_wide{op} = launch_{name};")
         emit(f"#define INFINILM_IX_WIDE_{op.upper()} 1")
 
-    # Each entry is built from the exact measured layouts. Unknown shapes
-    # must return an empty descriptor before scratch allocation or launch.
+    # Exact shape entries take priority over the verified intervals below.
+    # Unsupported shapes fall back before scratch allocation or launch.
     norm, dense, stage = [], [], []
     for tag, name in sorted(schedules.get("addnorm", {}).items(), key=lambda p: int(p[0])):
         n = int(tag)
@@ -147,6 +155,18 @@ def emit_tuning(header, schedules, available, sources, split):
         bind(scan, "dscan")
         stage.append((batch, tokens, prep, scan))
 
+    norm_ranges, stage_ranges = [], []
+    for tag, name in sorted(schedules.get("norm_range", {}).items()):
+        if tag not in intervals() or bind(name, "addnorm") not in (1, 2, 4):
+            raise ValueError(tag)
+        norm_ranges.append((*map(int, tag.split("_")), name))
+    for tag, (prep, scan) in sorted(schedules.get("stage_range", {}).items()):
+        if tag not in intervals() or prep != "ix5_dprep_1_1":
+            raise ValueError(tag)
+        bind(prep, "dprep")
+        bind(scan, "dscan")
+        stage_ranges.append((*map(int, tag.split("_")), prep, scan))
+
     vocab = []
     for tag, (start, finish) in sorted(schedules.get("vocab", {}).items()):
         width = bind(start, "shard")
@@ -164,6 +184,8 @@ def emit_tuning(header, schedules, available, sources, split):
     emit("inline NormFn norm_fn(unsigned long long n) {")
     for n, name in norm:
         emit(f"    if (n == {n}) return launch_{name};")
+    for lo, hi, name in norm_ranges:
+        emit(f"    if (n >= {lo} && n <= {hi}) return launch_{name};")
     emit("    return nullptr;\n}")
     emit("inline Sliced sliced_fn(unsigned long long d, unsigned long long k) {")
     for d, k, parts, mm, reduce in dense:
@@ -172,6 +194,8 @@ def emit_tuning(header, schedules, available, sources, split):
     emit("inline Staged staged_fn(unsigned long long n, unsigned long long t) {")
     for n, t, prep, scan in stage:
         emit(f"    if (n == {n} && t == {t}) return {{launch_{prep}, launch_{scan}}};")
+    for lo, hi, prep, scan in stage_ranges:
+        emit(f"    if (n == 1 && t >= {lo} && t <= {hi}) return {{launch_{prep}, launch_{scan}}};")
     emit("    return {};\n}")
     emit("struct Vocab { unsigned parts; CombineFn shard; CombineFn resolve; };")
     emit("inline Vocab vocab_fn(unsigned long long n) {")

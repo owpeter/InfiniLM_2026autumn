@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from biv150_tuning import emit_tuning, read_profiles, sha
+from biv150_intervals import interval_lengths, select_intervals
 
 
 class Tuning(unittest.TestCase):
@@ -37,6 +38,53 @@ class Tuning(unittest.TestCase):
         emit_tuning(h, table, self.available, items, {"sact": f"ix5_sact_{split}0000_1"})
         self.assertEqual(len(items), len(set(items)))
         return h.getvalue()
+
+    def interval_rows(self, kind):
+        add, _, _, _, prep, scan, *_ = self.available
+        key = scan if kind == "stage_range" else add
+
+        def timing(t):
+            return dict(samples=[[t, t + 2]] * 5, host=t + 2, device=t)
+        return [dict(rows=n, checked=True, prep=prep, measurements={"native": timing(6), key: timing(5)})
+                for n in interval_lengths()]
+
+    def test_bounded_intervals(self):
+        files = []
+        for kind in ("stage_range", "norm_range"):
+            rows = self.interval_rows(kind)
+            schedule = select_intervals(kind, rows)
+            self.assertEqual(set(schedule), {"32_127", "128_511", "512_2048"})
+            files.append(self.log(dict(interval=kind, probes=self.digest), *rows, dict(complete=True, schedule=schedule)))
+        picked = read_profiles(files, self.available)
+        picked["addnorm"] = {"128": "ix5_addnorm_1_1"}
+        header = self.emit(picked)
+        self.assertIn("if (n == 1 && t >= 32 && t <= 127)", header)
+        self.assertIn("if (n >= 512 && n <= 2048)", header)
+        self.assertLess(header.index("if (n == 128)"), header.index("if (n >= 128"))
+
+    def test_skip_weak_interval(self):
+        rows = self.interval_rows("stage_range")
+        rows[1]["measurements"]["native"] = rows[1]["measurements"]["ix5_dscan_4_2"]
+        table = select_intervals("stage_range", rows)
+        self.assertEqual(set(table), {"128_511", "512_2048"})
+        altered = table | {"32_127": ["ix5_dprep_1_1", "ix5_dscan_4_2"]}
+        with self.assertRaises(ValueError):
+            read_profiles([self.log(dict(interval="stage_range", probes=self.digest), *rows,
+                                    dict(complete=True, schedule=altered))], self.available)
+        with self.assertRaises(ValueError):
+            self.emit({"stage_range": {"16_127": altered["32_127"]}})
+
+    def test_reject_incomplete_interval(self):
+        rows = self.interval_rows("norm_range")
+        for payload in (rows[:3], rows + rows[:1], [dict(rows[0], checked=False), *rows[1:]]):
+            with self.assertRaises(ValueError):
+                select_intervals("norm_range", payload)
+        for times in ({"samples": [[1, 2]] * 5, "host": 2, "device": .9},
+                      {"samples": [[1, 2]] * 3, "host": 2, "device": 1},
+                      {"samples": [[1, float("inf")]] * 5, "host": float("inf"), "device": 1}):
+            rows[0]["measurements"]["native"] = times
+            with self.assertRaises(ValueError):
+                select_intervals("norm_range", rows)
 
     def test_default(self):
         header = self.emit(read_profiles([], {}))
