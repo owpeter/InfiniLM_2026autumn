@@ -101,6 +101,13 @@ extern "C" int ix_project(void *stream, Count n, const void *x, const void *gate
 #ifdef INFINILM_IX_SMALL_LINKED
 #include "nt_ix_small.h"
 
+extern "C" int ix_layout(void *stream, Count n, const void *x, void *out, int inverse) {
+    if (!n || n > 16384 || n % 16 || !x || !out || x == out) return -1;
+    if (inverse == 0) return ix5_pack(stream, view(x, n, 32, 64), view(out, 32, n, 64));
+    if (inverse == 1) return ix5_unpack(stream, view(x, 32, n, 64), view(out, n, 32, 64));
+    return -1;
+}
+
 extern "C" int ix_dense(void *stream, Count n, Count d, Count k,
                          const void *x, const void *w, void *out) {
     if ((n != 1 && n != 16) || d > 18992 || k > 2048) return 1;

@@ -20,6 +20,13 @@ def digest(p):
 def bind_small(header, schedule, available, sources):
     # Generate a shape-exact switch. Integer shape checks and the manifest
     # lookup also prevent injecting arbitrary expressions into the C++ file.
+    for name in ("ix5_pack_0_2", "ix5_unpack_0_2"):
+        d, expected = available[name]
+        if digest(d / "probe.so") != expected:
+            raise ValueError(name)
+        sources.extend(sorted(p for p in d.glob("*.cpp") if not p.name.endswith(".tmp.cpp")))
+        print(f'#include "{d / (name + ".h")}"', file=header)
+        print(f'constexpr auto ix5_{name.split("_")[1]} = launch_{name};', file=header)
     dense, shared = [], []
     used = set()
     for tag, name in sorted(schedule.items()):

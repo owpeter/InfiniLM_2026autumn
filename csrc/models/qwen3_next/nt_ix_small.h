@@ -10,3 +10,6 @@ extern "C" int ix_project_shared(void *stream, std::uint64_t n, const void *x, c
                                  const void *down, const void *ids, const void *scores,
                                  const void *activation, const void *shared_weight,
                                  const void *logit, void *scratch, void *out, int grouped);
+
+// Reversible [N,32,64] <-> [32,N,64] permutation for BF16 TP sums.
+extern "C" int ix_layout(void *stream, std::uint64_t n, const void *x, void *out, int inverse);

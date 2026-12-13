@@ -1,4 +1,8 @@
 #include "communication_group.hpp"
+#ifdef INFINILM_NT_IX_SMALL
+#include "models/qwen3_next/nt_ix_small.h"
+#include <cstdio>
+#endif
 #ifdef INFINILM_NT_IX_PEER
 #include "nt_ix_peer.h"
 #include <array>
@@ -399,6 +403,35 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
     requireSubmissionPolicy(runtime);
     const auto dtype = cclDataType(input->dtype());
     const auto count = input->numel();
+#ifdef INFINILM_NT_IX_SMALL
+    // Keep 64 adjacent features of every prompt row in one CCL partition.
+    // Each logical (token, feature) still participates in its own TP reduction.
+    // Larger BF16 sums can otherwise use a different rank order for each row.
+    static const bool feature_major = [] {
+        const auto *p = std::getenv("INFINILM_IX_ORDERED");
+        return p && std::string(p) == "1";
+    }();
+    if (feature_major && runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
+        && dtype == infinicclBFloat16 && op == infinicclSum
+        && count > 16 * 2048 && count <= 16384 * 2048 && count % (16 * 2048) == 0
+        && input->ndim() >= 2 && input->size(input->ndim() - 1) == 2048
+        && !runtime.isGraphRecording()
+        && runtime.graphCaptureState() == infinilm::execution::graph::GraphManager::CaptureState::kInactive) {
+        const auto rows = count / 2048;
+        auto packed = Tensor::empty(runtime, {32, rows, 64}, input->dtype());
+        auto *tmp = packed->data();
+        submitNow(runtime, output, input, [=](const void *src, void *dst, void *stream) {
+            if (ix_layout(stream, rows, src, tmp, 0)) std::_Exit(86);
+            const auto rc = infinicclAllReduce(tmp, tmp, count, dtype, op, communicator, stream);
+            if (rc == infinicclSuccess && ix_layout(stream, rows, tmp, dst, 1)) std::_Exit(86);
+            return rc;
+        });
+        static std::once_flag reported;
+        std::call_once(reported, [] { std::fprintf(stderr, "[ix-ordered] active f64\n"); });
+        INFINILM_TRACE_OP(NineToothedOrderedSum, output);
+        return;
+    }
+#endif
 #ifdef INFINILM_NT_IX_PEER
     if (runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
         && dtype == infinicclBFloat16 && op == infinicclSum
