@@ -26,6 +26,13 @@ inline bool can_mix(Count n, const char* plan) {
     return std::strcmp(plan, n < 2048 ? "m16ki1a128" : "m64ki5a256") == 0;
 }
 
+// Only lengths with positive margins on both rank orders and both routing
+// patterns have been checked through the complete split and BF16 reductions.
+inline bool can_split(Count n, const char* plan) {
+    if (!plan || (n != 512 && n != 1024 && n != 2048 && n != 3072)) return false;
+    return std::strcmp(plan, n < 2048 ? "m16ki1a128" : "m64ki5a256") == 0;
+}
+
 // rank_pairs initializes a table of rows/16 expert IDs even for larger tiles.
 // Only the first rows/m of those entries are read by the new AOT kernels.
 struct WideLayout {
@@ -54,3 +61,13 @@ extern "C" int ix_prompt_can_mix(std::uint64_t tokens);
 extern "C" int ix_mixed_prompt(int device, void* stream, std::uint64_t tokens,
         const void* hidden, const void* w13, const void* w2, const void* scores, const void* ids,
         const void* shared, const void* logit, void* scratch, void* output);
+
+// The callback consumes one complete n x 1024 BF16 view in-place, on the
+// specified stream. Its lifetime ends before this function returns.
+using IxReducePlane = int (*)(void* context, void* stream, unsigned plane,
+                              void* data, std::uint64_t elements);
+extern "C" int ix_prompt_can_split(std::uint64_t tokens);
+extern "C" int ix_split_prompt(int device, void* stream, std::uint64_t tokens,
+        const void* hidden, const void* w13, const void* w2, const void* scores, const void* ids,
+        const void* shared, const void* logit, void* scratch, void* planes, void* output,
+        IxReducePlane reduce, void* context);

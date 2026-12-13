@@ -6,6 +6,7 @@ aot=${2:?grouped_v4 AOT folder}
 experts=${3:?frozen experts folder}
 out=${4:?new destination}
 mix=${5:-}  # Optional directory of checked ix5_pmix probes.
+planes=${6:-}  # Optional checked contiguous plane fold and reassembly.
 sdk=${COREX_HOME:-/usr/local/corex}
 export CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1
 test -f "$aot/plans.inc" && test -f "$experts/libinfinilm_nt_experts.so"
@@ -41,6 +42,36 @@ PY
         objects+=("$obj")
     done
     sha256sum "$mix/manifest.json" "$kernel/probe.so" "${sources[@]}" > "$out/mix.sha256"
+fi
+if [[ -n "$planes" ]]; then
+    test -n "$mix"
+    names=(ix5_pwire_10512_2 ix5_pjoinrows_80512_4)
+    python -B - "$planes" "${names[@]}" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+meta = json.loads((root / "manifest.json").read_text())
+for name in sys.argv[2:]:
+    if hashlib.sha256((root / name / "probe.so").read_bytes()).hexdigest() != meta["binaries"][name]:
+        raise RuntimeError("Mismatched prompt plane kernel " + name)
+PY
+    inputs=("$planes/manifest.json")
+    srcs=("$src/scripts/ninetoothed/tp8_prompt_split.cpp")
+    for name in "${names[@]}"; do
+        inc+=("-I$planes/$name")
+        inputs+=("$planes/$name/probe.so")
+        for f in "$planes/$name"/*.cpp; do
+            [[ "$f" == *.tmp.cpp ]] || srcs+=("$f")
+        done
+    done
+    for f in "${srcs[@]}"; do
+        obj="$out/plane_${#objects[@]}.o"
+        g++ -std=c++17 -O3 -fPIC "${inc[@]}" -c "$f" -o "$obj"
+        objects+=("$obj")
+    done
+    sha256sum "${inputs[@]}" "${srcs[@]}" > "$out/planes.sha256"
 fi
 lib="$out/libinfinilm_nt_prompt.so"
 g++ -shared -fPIC "$out/ranges.o" "${objects[@]}" -L"$sdk/lib64" -L"$experts" \

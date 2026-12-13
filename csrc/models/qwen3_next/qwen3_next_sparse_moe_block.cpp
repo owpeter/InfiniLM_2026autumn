@@ -250,6 +250,42 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
                 const nt_prompt::Layout layout(count);
                 auto scratch = Tensor::empty(runtime, {layout.elements()}, DataType::kBFloat16);
 #ifdef INFINILM_NT_IX_PMIX
+#ifdef INFINILM_NT_IX_PLANES
+                static const bool split = [] {
+                    const auto *v = std::getenv("INFINILM_IX_PLANES");
+                    return v && std::strcmp(v, "1") == 0;
+                }();
+                if (split && !adjacent && ix_prompt_can_split(count)
+                    && runtime.device().type() == Device::Type::kIluvatar
+                    && runtime.graphCaptureState() == infinilm::execution::graph::GraphManager::CaptureState::kInactive) {
+                    auto planes = Tensor::empty(runtime, {2, count, 1024}, DataType::kBFloat16);
+                    struct Reduction {
+                        Runtime &runtime;
+                        infinicclComm_t comm;
+                        Tensor &planes;
+                    } ctx{runtime, local_comm_, planes};
+                    auto reduce = [](void *opaque, void *stream, unsigned part, void *base, std::uint64_t numel) {
+                        auto &c = *static_cast<Reduction *>(opaque);
+                        if (part >= 2 || stream != c.runtime.stream()) return -1;
+                        auto slice = c.planes->narrow({{0, part, 1}});
+                        if (slice->data() != base || slice->numel() != numel || !slice->is_contiguous()) return -2;
+                        engine::distributed::allreduce_(c.runtime, slice, slice, infinicclSum, c.comm);
+                        return 0;
+                    };
+                    const int rc = ix_split_prompt(runtime.device().index(), stream, count,
+                        hidden_states->data(), weights.packed_w13->data(), weights.packed_w2->data(),
+                        scores->data(), ids->data(), shared->data(), logit->data(), scratch->data(),
+                        planes->data(), mixed->data(), reduce, &ctx);
+                    if (rc) throw std::runtime_error("TP8 split expert projection: " + std::to_string(rc));
+                    static std::once_flag logged;
+                    std::call_once(logged, [count] {
+                        std::fprintf(stderr, "[ix-planes] active %zu rows\n", static_cast<size_t>(count));
+                    });
+                    INFINILM_TRACE_OP(NineToothedSplitExperts, mixed);
+                    IX_PHASE_MARK("expert");
+                    return mixed->view(shape);
+                }
+#endif
                 static const bool fuse = [] {
                     const auto* v = std::getenv("INFINILM_IX_PMIX");
                     return v && std::strcmp(v, "1") == 0;
