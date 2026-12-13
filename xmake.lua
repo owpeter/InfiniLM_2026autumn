@@ -149,6 +149,9 @@ target("_infinilm")
             if os.getenv("INFINILM_NT_IX_SMALL") == "1" then
                 add_defines("INFINILM_NT_IX_SMALL")
             end
+            if os.getenv("INFINILM_NT_IX_HEADS") == "1" then
+                add_defines("INFINILM_NT_IX_HEADS")
+            end
             if os.getenv("INFINILM_NT_IX_PEER") == "1" then
                 add_defines("INFINILM_NT_IX_PEER")
                 add_links("infinilm_nt_peer")

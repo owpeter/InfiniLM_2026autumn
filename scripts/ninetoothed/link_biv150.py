@@ -82,6 +82,7 @@ def main():
     p.add_argument("--base", type=Path, required=True, help="Previous expert library directory")
     p.add_argument("--headers", type=Path, nargs="+", required=True)
     p.add_argument("--tiles", type=Path, help="JSON map from operation to tile_warps")
+    p.add_argument("--heads", type=Path, help="Successful measure_heads.py log with selected launches")
     p.add_argument("--small", type=Path, help="Explicitly selected small GEMM winners")
     p.add_argument("--jobs", type=int, default=4)
     args = p.parse_args()
@@ -99,6 +100,12 @@ def main():
             assert name not in available
             available[name] = directory.resolve() / name, sha
     small = json.loads(args.small.read_text()) if args.small else None
+    heads = {}
+    if args.heads:
+        result = json.loads(args.heads.read_text().splitlines()[-1])
+        if not result.get("complete") or set(result["schedule"]) != {"qk", "attngate", "select", "finish"}:
+            raise ValueError("incomplete head probe")
+        heads = result["schedule"]
     sources = []
     with (out / "ix5_bindings.h").open("x") as header:
         for kind, settings in variants.items():
@@ -111,6 +118,19 @@ def main():
         print("constexpr int ix5_down_width =", int(variants["down"].split("_")[0]), ";", file=header)
         if small is not None:
             bind_small(header, small, available, sources)
+        if heads:
+            for kind, name in sorted(heads.items()):
+                d, sha = available[name]
+                if not name.startswith(f"ix5_{kind}_") or digest(d / "probe.so") != sha:
+                    raise ValueError(name)
+                sources.extend(sorted(f for f in d.glob("*.cpp") if not f.name.endswith(".tmp.cpp")))
+                print(f'#include "{d / (name + ".h")}"', file=header)
+                print(f'constexpr auto ix5_{kind} = launch_{name};', file=header)
+            width = int(heads["select"].split("_")[2])
+            if width not in (512, 1024, 2048, 4096) or heads["finish"] != f"ix5_finish_{width}_1":
+                raise ValueError("incompatible vocabulary partials")
+            print("constexpr int ix5_logits_width =", width, ";", file=header)
+            print("#define INFINILM_IX_HEADS_LINKED 1", file=header)
     root = Path(__file__).resolve().parents[2]
     sources.append(Path(__file__).with_name("biv150_bridge.cpp").resolve())
     cxx = os.environ.get("CXX", "g++")
@@ -130,7 +150,7 @@ def main():
     subprocess.run([cxx, "-shared", "-fPIC", *objects, "-L" + str(args.base), "-linfinilm_nt_experts",
                     "-L" + str(sdk / "lib64"), "-l:libcuda.so.1", "-lcudart", "-Wl,-z,defs",
                     "-Wl,-rpath,$ORIGIN", "-Wl,-soname," + lib.name, "-o", str(lib)], check=True)
-    manifest = {"tiles": variants, "small": small, "sources": {s.name: digest(s) for s in sources},
+    manifest = {"tiles": variants, "small": small, "heads": heads, "sources": {s.name: digest(s) for s in sources},
                 "experts": digest(args.base / "libinfinilm_nt_experts.so"), "library": digest(lib)}
     (out / "link.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(lib, digest(lib))

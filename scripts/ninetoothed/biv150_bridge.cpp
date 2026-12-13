@@ -155,3 +155,37 @@ extern "C" int ix_delta(void *stream, Count n, Count rows,
                      view(a_log, 4), view(bias, 4), view(qkv, n, 1024), view(g, n, 4),
                      view(beta, n, 4), view(z, n, 512));
 }
+
+#ifdef INFINILM_IX_HEADS_LINKED
+#include "nt_ix_heads.h"
+#include "infinilm_delta_gated_norm.h"
+
+extern "C" int ix_qk(void *stream, Count n, Count capacity, const void *packed, const void *qw,
+                     const void *kw, const void *pos, const void *table, void *out) {
+    if (!n || n > 16384 || !capacity || !packed || !qw || !kw || !pos || !table || !out) return -1;
+    return ix5_qk(stream, view(packed, n, 1536), view(qw, 256), view(kw, 256), view(pos, n),
+                  view(table, capacity, 64), view(out, 3 * n, 256));
+}
+
+extern "C" int ix_attngate(void *stream, Count n, const void *packed, const void *attention, void *out) {
+    if (!n || n > 16384 || !packed || !attention || !out) return -1;
+    return ix5_attngate(stream, view(packed, n, 1536), view(attention, n, 512), view(out, n, 512));
+}
+
+extern "C" int ix_greedy(void *stream, Count n, const void *scores, void *scratch, void *out) {
+    if (!n || n > 16 || !scores || !scratch || !out) return -1;
+    constexpr Count parts = (151936 + ix5_logits_width - 1) / ix5_logits_width;
+    static_assert(parts <= 320);
+    int rc = ix5_select(stream, view(scores, n, 151936), view(scratch, n, parts));
+    if (rc) return rc;
+    return ix5_finish(stream, view(scores, n, 151936), view(scratch, n, parts), view(out, n));
+}
+
+extern "C" int ix_gated(void *stream, Count rows, float eps, const void *delta, const void *z,
+                        const void *weight, void *out) {
+    if (!rows || rows > 65536 || !delta || !z || !weight || !out) return -1;
+    double scalar = eps;
+    return launch_infinilm_delta_gated_norm(stream, view(delta, rows, 128), view(z, rows, 128),
+                                           view(weight, 128), view(&scalar, 1), view(out, rows, 128));
+}
+#endif

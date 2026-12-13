@@ -1,3 +1,6 @@
+#ifdef INFINILM_NT_IX_HEADS
+#include "nt_ix_heads.h"
+#endif
 #include "qwen3_next_gated_deltanet.hpp"
 #ifdef INFINILM_NT_BIV150
 #include "nt_biv150.h"
@@ -542,14 +545,23 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
         {batch_size * seq_len * local_num_value_heads_, value_head_dim_},
         {static_cast<infinilm::runtime::Stride>(value_head_dim_), 1});
 #ifdef INFINILM_NT_EXPERTS
-    if (is_decode && runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
+#ifdef INFINILM_NT_IX_HEADS
+    const bool gated_shape = delta_out_2d->size(0) <= 65536;
+#else
+    const bool gated_shape = is_decode && delta_out_2d->size(0) <= 128;
+#endif
+    if (gated_shape && runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
         && !runtime.isGraphRecording() && local_num_value_heads_ == 4 && value_head_dim_ == 128
-        && delta_out_2d->size(0) > 0 && delta_out_2d->size(0) <= 128
+        && delta_out_2d->size(0) > 0
         && delta_out_2d->dtype() == infinilm::runtime::DataType::kBFloat16
         && z->dtype() == delta_out_2d->dtype() && z->numel() == delta_out_2d->numel()
         && z->is_contiguous() && norm_->weight()->is_contiguous() && norm_->dtype() == z->dtype()) {
         auto gated = infinilm::runtime::Tensor::empty(runtime, z->shape(), z->dtype());
+#ifdef INFINILM_NT_IX_HEADS
+        const auto rc = ix_gated(runtime.stream(),
+#else
         const auto rc = infinilm_nt_delta_norm(runtime.device().index(), runtime.stream(),
+#endif
             delta_out_2d->size(0), static_cast<float>(norm_->eps()), delta_out_2d->data(), z->data(),
             norm_->weight()->data(), gated->data());
         if (rc != 0) throw std::runtime_error("NineToothed gated normalization launch failed: " + std::to_string(rc));

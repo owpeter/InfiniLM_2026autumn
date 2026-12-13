@@ -1,3 +1,6 @@
+#ifdef INFINILM_NT_IX_HEADS
+#include "nt_ix_heads.h"
+#endif
 #include "qwen3_next_attention.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../weights/weights.hpp"
@@ -158,6 +161,63 @@ infinilm::runtime::Tensor Qwen3NextAttention::forward_paged_(const infinilm::run
     ASSERT_EQ(batch_size, 1);
 
     auto [q_proj_out, k, v] = qkv_proj_->forward_split(runtime, hidden_states_mutable);
+#ifdef INFINILM_NT_IX_HEADS
+    using namespace infinilm::runtime;
+    // forward_split returns three views of the same packed projection. Prove
+    // its offsets, head geometry and cache format before using the shared base.
+    if (runtime.device().type() == Device::Type::kIluvatar && !runtime.isGraphRecording()
+        && seq_len > 0 && seq_len <= 16384 && head_dim_ == 256
+        && num_attention_heads_ == 2 && num_key_value_heads_ == 1
+        && q_proj_out->shape() == Shape{1, seq_len, 1024}
+        && k->shape() == Shape{1, seq_len, 256} && v->shape() == k->shape()
+        && q_proj_out->dtype() == DataType::kBFloat16 && k->dtype() == q_proj_out->dtype()
+        && v->dtype() == q_proj_out->dtype() && q_proj_out->stride(1) == 1536
+        && q_proj_out->stride(2) == 1 && k->stride(1) == 1536 && k->stride(2) == 1
+        && v->stride(1) == 1536 && v->stride(2) == 1
+        && static_cast<const std::uint16_t *>(q_proj_out->data()) + 1024 == k->data()
+        && static_cast<const std::uint16_t *>(q_proj_out->data()) + 1280 == v->data()
+        && position_ids && position_ids->device() == runtime.device() && position_ids->is_contiguous()
+        && position_ids->dtype() == DataType::kInt64
+        && (position_ids->shape() == Shape{seq_len} || position_ids->shape() == Shape{1, seq_len})
+        && rotary_emb_->algo() == layers::RoPE::Algo::GPT_NEOX && !rotary_emb_->mrope_section()
+        && rotary_emb_->head_dim() == 256 && rotary_emb_->rotary_dim() == 64
+        && static_cast<float>(q_norm_->eps()) == 1.e-6f && static_cast<float>(k_norm_->eps()) == 1.e-6f) {
+        const auto &table = rotary_emb_->cos_cache();
+        const auto &sin = rotary_emb_->sin_cache();
+        const auto qw = q_norm_->weight(), kw = k_norm_->weight();
+        const auto bf = [&](const Tensor &t) {
+            return t && t->dtype() == DataType::kBFloat16 && t->device() == runtime.device();
+        };
+        if (bf(table) && bf(sin) && bf(qw) && bf(kw) && qw->is_contiguous() && kw->is_contiguous()
+            && qw->shape() == Shape{256} && kw->shape() == Shape{256}
+            && table->shape() == Shape{rotary_emb_->max_seq_len(), 32} && sin->shape() == table->shape()
+            && table->stride(0) == 64 && table->stride(1) == 1 && sin->stride(0) == 64
+            && sin->stride(1) == 1 && static_cast<const std::uint16_t *>(table->data()) + 32 == sin->data()) {
+            runtime.assertOwnerThread();
+            auto qk = Tensor::empty(runtime, {3 * seq_len, 256}, DataType::kBFloat16);
+            if (ix_qk(runtime.stream(), seq_len, table->size(0), q_proj_out->data(), qw->data(), kw->data(),
+                      position_ids->data(), table->data(), qk->data()))
+                throw std::runtime_error("NineToothed rotary QK launch failed");
+            INFINILM_TRACE_OP(NineToothedQKNormRope, qk);
+            auto queries = qk->narrow({{0, 0, 2 * seq_len}})->view({seq_len, 2, 256});
+            auto keys = qk->narrow({{0, 2 * seq_len, seq_len}})->view({seq_len, 1, 256});
+            auto values = v->as_strided({seq_len, 1, 256}, {1536, 256, 1});
+            auto a = attn_->forward(queries, keys, values, forward_context);
+            if (bf(a) && a->numel() == seq_len * 512 && a->is_contiguous()) {
+                auto gated = Tensor::empty(runtime, a->shape(), DataType::kBFloat16);
+                if (ix_attngate(runtime.stream(), seq_len, q_proj_out->data(), a->data(), gated->data()))
+                    throw std::runtime_error("NineToothed attention gate launch failed");
+                INFINILM_TRACE_OP(NineToothedAttentionGate, gated);
+                return o_proj_->forward(runtime, gated);
+            }
+            // The attention backend has already populated KV. Do not run it twice.
+            auto logits = q_proj_out->as_strided({seq_len, 2, 512}, {1536, 512, 1})
+                              ->narrow({{2, 256, 256}})->contiguous(runtime)->view({seq_len, 512});
+            layers::attention::detail::apply_output_gate(runtime, a, logits, true);
+            return o_proj_->forward(runtime, a);
+        }
+    }
+#endif
     auto q_proj_heads = q_proj_out->as_strided(
         {seq_len, num_attention_heads_, head_dim_ * 2},
         {q_proj_out->stride(1), static_cast<infinilm::runtime::Stride>(head_dim_ * 2), 1});

@@ -1,3 +1,6 @@
+#ifdef INFINILM_NT_IX_HEADS
+#include "models/qwen3_next/nt_ix_heads.h"
+#endif
 #include "request_sampling.hpp"
 
 #include "runtime/runtime.hpp"
@@ -41,6 +44,16 @@ void sample_request_token(
     if (greedy) {
         INFINILM_ASSERT((logits->ndim() == 1 || batched) && logits->numel() > 0);
         INFINILM_ASSERT(indices->numel() == num_rows);
+#ifdef INFINILM_NT_IX_HEADS
+        if (device_type == Device::Type::kIluvatar && num_rows <= 16
+            && logits->numel() == num_rows * 151936 && logits->dtype() == DataType::kBFloat16
+            && logits->is_contiguous() && indices->is_contiguous() && indices->dtype() == DataType::kInt64) {
+            auto scratch = Tensor::empty(runtime, {num_rows, 320}, DataType::kInt32);
+            if (ix_greedy(runtime.stream(), num_rows, logits->data(), scratch->data(), indices->data()))
+                throw std::runtime_error("NineToothed batched greedy argmax launch failed");
+            return;
+        }
+#endif
         // Provider Argmax supports the common one-dimensional reduction. Keep
         // each result scalar (including B=1), matching a full-row reduction.
         auto flat_indices = indices->view({num_rows});
