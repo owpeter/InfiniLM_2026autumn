@@ -31,7 +31,11 @@ struct alignas(128) Stage {
 #ifdef IX_PEER_COLUMNS
     std::uint16_t reduced[capacity / ranks];
 #endif
+#ifdef IX_PEER_PROMPT_BURST
+    volatile std::uint32_t words[ranks][2 * capacity];
+#else
     volatile std::uint32_t words[ranks][capacity];
+#endif
 };
 
 struct Mailboxes {
@@ -263,6 +267,55 @@ int transport(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint16_
 #if defined(IX_PEER_PAIRS) || defined(IX_PEER_VOCAB)
 #include "ix_pair_bits.h"
 #endif
+#ifdef IX_PEER_PROMPT_BURST
+#include "ix_prompt_pairs.h"
+static_assert(capacity == prompt_pairs::maximum && ranks == prompt_pairs::ranks);
+
+// Split once between ranks in flat order. Each thread posts its whole
+// burst before consuming the corresponding peer words. Scatter and gather
+// use disjoint slots. An escaped pair has a matching secondary slot.
+// The local shard already occupies its final destination during gather.
+template<int Stripes, bool Gather>
+__global__ void prompt_transfer(Mailboxes boxes, int rank, const std::uint16_t *source,
+                                int shard, unsigned seq, std::uint16_t *out) {
+    constexpr int step = Stripes * prompt_pairs::threads;
+    constexpr int burst = IX_PEER_PROMPT_BURST;
+    const int other = rank ^ (static_cast<int>(blockIdx.x) / Stripes);
+    const int first = static_cast<int>(blockIdx.x) % Stripes * prompt_pairs::threads
+                    + static_cast<int>(threadIdx.x);
+    auto &local = boxes.buffer[rank][seq & 1u];
+    auto &peer = boxes.buffer[other][seq & 1u];
+    const auto *input = Gather ? source : source + other * shard;
+    auto *target = Gather ? out + other * shard : local.data[other];
+    if (rank == other) {
+        if constexpr (!Gather) {
+            for (int k = first; k < shard; k += step) target[k] = input[k];
+        }
+        return;
+    }
+    const int pairs = shard / 2;
+    constexpr int base = Gather ? capacity : 0;
+    for (int i = first; i < pairs; i += burst * step) {
+        prompt_pairs::push<burst>(peer.words[rank] + base, input, pairs, i, step);
+        prompt_pairs::pull<burst>(local.words[other] + base, target, pairs, i, step);
+    }
+}
+
+template<bool Gather>
+int send_prompt(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint16_t *src,
+                int shard, unsigned seq, int stripes, std::uint16_t *out) {
+    const int blocks = ranks * stripes;
+    constexpr int threads = prompt_pairs::threads;
+    switch (stripes) {
+        case 1: prompt_transfer<1, Gather><<<blocks, threads, 0, stream>>>(boxes, rank, src, shard, seq, out); break;
+        case 2: prompt_transfer<2, Gather><<<blocks, threads, 0, stream>>>(boxes, rank, src, shard, seq, out); break;
+        case 4: prompt_transfer<4, Gather><<<blocks, threads, 0, stream>>>(boxes, rank, src, shard, seq, out); break;
+        default: prompt_transfer<8, Gather><<<blocks, threads, 0, stream>>>(boxes, rank, src, shard, seq, out); break;
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+#endif
+
 #if defined(IX_PEER_PAIRS)
 template<int Stripes, Phase phase>
 __global__ void pairs(Mailboxes peers, int rank, const std::uint16_t *src, unsigned int seq,
@@ -509,7 +562,11 @@ extern "C" void ix_peer_release(void *group) {
 
 extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t count,
                            const void *src, void *dst, int variant, int stripes) {
-    if (!group || rank < 0 || rank >= ranks || !count || count > capacity || count % 8
+    bool supported = count <= capacity;
+#ifdef IX_PEER_PROMPT_BURST
+    supported = supported || prompt_pairs::eligible(count);
+#endif
+    if (!group || rank < 0 || rank >= ranks || !count || !supported || count % 8
         || !src || !dst || (reinterpret_cast<std::uintptr_t>(src) & 1)
         || variant < 0 || variant >= static_cast<int>(sizeof(kernels)/sizeof(kernels[0]))
         || (stripes != 1 && stripes != 2 && stripes != 4 && stripes != 8)) return -1;
@@ -522,6 +579,19 @@ extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t co
     auto *x = static_cast<const std::uint16_t *>(src);
     auto *base = &g->boxes.buffer[rank][epoch & 1u].data[0][0];
     std::int64_t strides[]{capacity, 1}, flat[]{1};
+#ifdef IX_PEER_PROMPT_BURST
+    if (count > capacity) {
+        const int shard = static_cast<int>(count / ranks);
+        auto *y = static_cast<std::uint16_t *>(dst);
+        auto *own = y + rank * shard;
+        int rc = send_prompt<false>(g->boxes, rank, s, x, shard, epoch, stripes, nullptr);
+        if (rc) return rc;
+        std::uint64_t shape[]{ranks, count / ranks}, output[]{count / ranks};
+        rc = kernels[variant](stream, {base, shape, strides}, {own, output, flat});
+        if (rc) return rc;
+        return send_prompt<true>(g->boxes, rank, s, own, shard, epoch, stripes, y);
+    }
+#endif
 #if defined(IX_PEER_SCATTER)
     // A short final batch needs exactly rows * 256 values per destination.
     // Scatter completes all input reads before the output can alias it.
