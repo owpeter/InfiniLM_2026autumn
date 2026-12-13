@@ -6,12 +6,45 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from biv150_tuning import emit_tuning, read_profiles, sha
-from biv150_single import SHAPES, projections, routed
+from biv150_single import SHAPES, projections, routed, head_statistics
 from biv150_intervals import interval_lengths, select_intervals
 from biv150_prompts import projection_samples, verified_prompts
 
 
 class Tuning(unittest.TestCase):
+    def test_head_pair_requires_bitwise_state_and_measured_win(self):
+        def record():
+            keys = {f"{s}_{w}" for s in (64, 128) for w in (1, 2, 4, 8, 16, 32)} | {"previous"}
+
+            def times(v):
+                return dict(device=v, host=v, samples=[[v, v] for _ in range(9)])
+
+            rows = [dict(previous="lib", probes="aot", driver="driver")]
+            for n in (1, 16):
+                rows.extend(dict(n=n, seed=i, inplace=alias,
+                                 checked={k: dict(exact=True, delta=[0] * 7) for k in keys})
+                            for i in range(6) for alias in (False, True))
+                rows.extend(dict(n=n, copies=c, inplace=alias,
+                                 results={k: times(8 if k == "64_1" else 10) for k in keys})
+                            for c, alias in ((1, True), (16, False), (16, True)))
+                rows.append(dict(n=n, exact=sorted(keys), selected="64_1",
+                                 worst={k: 1.25 if k == "64_1" else 1. for k in keys}))
+            rows.append(dict(complete=True, paired_cases=24, selected={"1": "64_1", "16": "64_1"}))
+            return rows
+
+        expected = dict(headconv="ix5_headconv1_64_1", headstep="ix5_headstep1_1_1")
+        rows = record()
+        self.assertEqual(head_statistics(rows, **rows[0]), expected)
+        for edit in (lambda r: r[1]["checked"]["64_1"].update(exact=False),
+                     lambda r: r[7]["checked"]["64_1"].update(delta=[.01] * 7),
+                     lambda r: r[13]["results"]["64_1"].update(host=3.),
+                     lambda r: r[14].update(inplace=True),
+                     lambda r: r[-1].update(paired_cases=23)):
+            rows = record()
+            edit(rows)
+            with self.assertRaises(ValueError):
+                head_statistics(rows, **rows[0])
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

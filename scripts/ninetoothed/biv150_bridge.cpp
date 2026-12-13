@@ -351,6 +351,34 @@ extern "C" int ix_sliced(void *stream, Count d, Count k, const void *x, const vo
 }
 
 #ifdef INFINILM_IX_HEADS_LINKED
+#ifdef INFINILM_IX_SHARED_HEADS_LINKED
+extern "C" int ix_head_step(void *stream, Count rows, Count slots, float eps,
+                            const void *packed, const void *taps, void *history, const void *cu,
+                            const void *first, const void *last, const void *logs, const void *bias,
+                            void *state, const void *weight, void *scratch, void *out) {
+    if (!rows || !slots || !(eps > 0) || !packed || !taps || !history || !cu || !first || !last
+        || !logs || !bias || !state || !weight || !scratch || !out || scratch == out) return -1;
+    // This path is fixed to one request. Both persistent pools use the
+    // engine's common state-slot descriptors. Commit each pool once.
+    auto *qkv = static_cast<std::uint16_t *>(scratch);
+    auto *z = qkv + 1024;
+    auto *raw = z + 512;
+    auto *g = static_cast<float *>(scratch) + 1024;
+    auto *beta = g + 4;
+    auto *stats = beta + 4;
+    static_assert(infinilm::ix::head_scratch_floats == (1024 + 512 + 512) / 2 + 4 + 4 + 10);
+    auto rc = ix5_headconv(stream, view(packed, 1, 1544), view(taps, 1024, 1, 4),
+                           view(history, rows, 1024, 3), view(cu, 2), view(first, 1), view(last, 1),
+                           view(logs, 4), view(bias, 4), view(qkv, 1, 1024),
+                           view(g, 1, 4), view(beta, 1, 4), view(stats, 1, 10), view(z, 1, 512));
+    if (rc) return rc;
+    rc = ix5_headstep(stream, view(qkv, 1, 1024), view(stats, 1, 10), view(beta, 1, 4),
+                      view(state, slots, 4, 128, 128), view(first, 1), view(last, 1), view(raw, 1, 4, 128));
+    if (rc) return rc;
+    return ix_gated(stream, 4, eps, raw, z, weight, out);
+}
+#endif
+
 extern "C" int ix_step_mode(Count batch) {
     auto op = step_fn(batch);
     return op.joint ? 2 : (op.step ? 1 : 0);

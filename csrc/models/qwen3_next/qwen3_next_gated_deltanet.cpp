@@ -390,6 +390,39 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             && valid(a_log, DataType::kBFloat16, 4) && valid(bias, DataType::kBFloat16, 4)) {
             auto packed = layers::linear::dense_projection(runtime, hidden_states, packed_decode_weight_, std::nullopt);
             IX_PHASE_MARK("delta_projection");
+#if defined(INFINILM_NT_IX_SHARED_HEADS) && defined(INFINILM_NT_IX_STEP) && defined(INFINILM_NT_IX_HEADS)
+            static const bool share_heads = [] {
+                const char *v = std::getenv("INFINILM_IX_SHARED_HEADS");
+                return v && v[0] == '1' && v[1] == '\0';
+            }();
+            if (share_heads && is_decode && seq_len == 1 && requests == 1
+                && device_.type() == Device::Type::kIluvatar && local_num_key_heads_ == 2
+                && local_num_value_heads_ == 4 && key_head_dim_ == 128 && value_head_dim_ == 128
+                && runtime.graphCaptureState() == infinilm::execution::graph::GraphManager::CaptureState::kInactive
+                && valid(packed, DataType::kBFloat16, 1544) && norm_->eps() > 0
+                && valid(norm_->weight(), DataType::kBFloat16, 128)) {
+                auto pool = forward_context.ssm_state_vec[layer_idx_];
+                if (pool && pool->ndim() == 4 && pool->size(0) && pool->size(1) == 4
+                    && pool->size(2) == 128 && pool->size(3) == 128
+                    && valid(pool, DataType::kBFloat16, pool->size(0) * 65536)) {
+                    auto scratch = Tensor::empty(runtime, {ix::head_scratch_floats}, DataType::kFloat32);
+                    auto gated = Tensor::empty(runtime, {1, 1, 512}, DataType::kBFloat16);
+                    const int rc = ix_head_step(runtime.stream(), state->size(0), pool->size(0),
+                        static_cast<float>(norm_->eps()), packed->data(), weight->data(), state->data(),
+                        cu->data(), first->data(), last->data(), a_log->data(), bias->data(), pool->data(),
+                        norm_->weight()->data(), scratch->data(), gated->data());
+                    if (rc) throw std::runtime_error("shared DeltaNet head statistics: " + std::to_string(rc));
+                    static std::once_flag reported;
+                    std::call_once(reported, [] { std::fprintf(stderr, "[ix-shared-heads] active 1\n"); });
+                    INFINILM_TRACE_OP(NineToothedDeltaSharedHeads, gated);
+                    IX_PHASE_MARK("recurrence");
+#ifdef INFINILM_NT_IX_PEER_NORM
+                    if (adjacent) return adjacent->project(runtime, *out_proj_, gated);
+#endif
+                    return out_proj_->forward(runtime, gated);
+                }
+            }
+#endif
             conv_qkv = Tensor::empty(runtime, {1, seq_len, 1024}, DataType::kBFloat16);
             z = Tensor::empty(runtime, {1, seq_len, 512}, DataType::kBFloat16);
 #ifdef INFINILM_NT_IX_PROMPT_DELTA

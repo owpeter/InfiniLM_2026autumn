@@ -94,6 +94,8 @@ def main():
     p.add_argument("--expert-profile", type=Path, help="Verified one-token gate and down projection pair")
     p.add_argument("--profiles", nargs="*", type=Path,
                    help="Verified split, scan, RMSNorm and wider expert logs. No paths links a fallback table.")
+    p.add_argument("--head-profile", type=Path, nargs=3, metavar=("LOG", "DEPLOYMENT", "DRIVER"),
+                   help="verified one-row temporal/recurrent profile, reference directory and native harness")
     p.add_argument("--input-packet", action="store_true", help="link packed signed input expansion")
     p.add_argument("--packed32", action="store_true", help="extend the private TP8 bridge to 17..32 requests")
     p.add_argument("--jobs", type=int, default=4)
@@ -154,6 +156,12 @@ def main():
         static = {k: v for k, v in small.items() if before.get(k) != v}
     if args.packed32 and (not args.profiles or not heads or not args.tails):
         raise ValueError("packed 32 requires the tuned bridge, gated norm and packed tails")
+    head_pair = None
+    if args.head_profile:
+        from biv150_single import checked_heads
+        if not tuned or not heads or variants["delta"] != "128_1":
+            raise ValueError("sharing requires the original measured convolution and recurrence")
+        head_pair = checked_heads(*args.head_profile, available, tuned)
     sources = []
     with (out / "ix5_bindings.h").open("x") as header:
         for kind, settings in variants.items():
@@ -210,6 +218,15 @@ def main():
                 raise ValueError("incompatible vocabulary partials")
             print("constexpr int ix5_logits_width =", width, ";", file=header)
             print("#define INFINILM_IX_HEADS_LINKED 1", file=header)
+        if head_pair:
+            for kind, name in head_pair.items():
+                d, sha = available[name]
+                if digest(d / "probe.so") != sha:
+                    raise ValueError("changed head statistics kernels")
+                sources.extend(sorted(f for f in d.glob("*.cpp") if not f.name.endswith(".tmp.cpp")))
+                print(f'#include "{d / (name + ".h")}"', file=header)
+                print(f"constexpr auto ix5_{kind} = launch_{name};", file=header)
+            print("#define INFINILM_IX_SHARED_HEADS_LINKED 1", file=header)
         if args.input_packet:
             name = "ix5_expandids_256_1"
             d, sha = available[name]
@@ -247,6 +264,9 @@ def main():
     manifest = {"tiles": variants, "small": small, "heads": heads, "split": split,
                 "codec": codec, "tails": args.tails, "tuned": tuned, "sources": {s.name: digest(s) for s in sources},
                 "experts": digest(args.base / "libinfinilm_nt_experts.so"), "library": digest(lib)}
+    if head_pair:
+        manifest["head_pair"] = head_pair
+        manifest["head_profile"] = digest(args.head_profile[0])
     if args.input_packet:
         manifest["input_packet"] = "ix5_expandids_256_1"
     if args.packed32:

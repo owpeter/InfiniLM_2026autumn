@@ -51,3 +51,13 @@ extern "C" int ix_delta(void *stream, std::uint64_t n, std::uint64_t rows,
                        const void *cu, const void *in, const void *out,
                        const void *a_log, const void *bias, void *qkv, void *g,
                        void *beta, void *z);
+
+namespace infinilm::ix {
+// One contiguous workspace in bytes. QKV, Z and raw recurrence occupy
+// 2048 BF16 entries. G, beta and the ten reusable statistics use FP32.
+inline constexpr std::uint64_t head_scratch_floats = 1024 + 4 + 4 + 10;
+} // namespace infinilm::ix
+extern "C" int ix_head_step(void *stream, std::uint64_t rows, std::uint64_t slots, float eps,
+                            const void *packed, const void *taps, void *history, const void *cu,
+                            const void *first, const void *last, const void *logs, const void *bias,
+                            void *state, const void *weight, void *scratch, void *out);

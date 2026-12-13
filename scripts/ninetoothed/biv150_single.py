@@ -137,3 +137,57 @@ def override(reference, dense, expert, available, small, tuned):
         if new != old and any(manifest(name) != rows[0]["probes"] for name in new.values()):
             raise ValueError("different single expert manifest")
         tuned["gemv"] = new
+
+
+def head_statistics(rows, *, previous, probes, driver):
+    """Select a single-request head pair only after state and output bit checks."""
+    if (len(rows) != 34 or not rows[-1].get("complete") or rows[-1].get("paired_cases") != 24
+            or rows[0].get("previous") != previous or rows[0].get("probes") != probes
+            or rows[0].get("driver") != driver):
+        raise ValueError("incomplete or changed head statistics profile")
+    # Multi-request sharing has a different rounding profile and is not linked here.
+    trials = [v for v in rows if v.get("n") == 1]
+    if len(trials) != 16:
+        raise ValueError("missing one-request trials")
+    variants = {f"{span}_{width}" for span in (64, 128) for width in (1, 2, 4, 8, 16, 32)} | {"previous"}
+    exact = variants.copy()
+    for i, row in enumerate(trials[:12]):
+        if (row["seed"] != i // 2 or row["inplace"] is not bool(i % 2)
+                or set(row["checked"]) != variants):
+            raise ValueError("incomplete temporal and recurrent pool cases")
+        for key, check in row["checked"].items():
+            if check["exact"] is not True:
+                exact.discard(key)
+            elif check["delta"] != [0.] * 7:
+                raise ValueError("nonzero history, gate, recurrent or output delta")
+    selected = trials[-1]["selected"]
+    if ("previous" not in exact or trials[-1]["exact"] != sorted(exact)
+            or selected not in exact or selected == "previous" or selected != rows[-1]["selected"]["1"]):
+        raise ValueError("head pair did not preserve all state and result bits")
+    rates = {k: float("inf") for k in variants}
+    for row, expected in zip(trials[12:15], ((1, True), (16, False), (16, True))):
+        data = row["results"]
+        if (row["copies"], row["inplace"]) != expected or set(data) != variants:
+            raise ValueError("unexpected head measurement")
+        for key, result in data.items():
+            timing(result)
+            for clock in ("host", "device"):
+                rates[key] = min(rates[key], data["previous"][clock] / result[clock])
+    if (trials[-1]["worst"] != rates or rates[selected] != max(rates[k] for k in exact)
+            or rates[selected] < 1.04):
+        raise ValueError("mismatched head improvement")
+    span, width = selected.split("_")
+    return {"headconv": f"ix5_headconv1_{span}_1", "headstep": f"ix5_headstep1_{width}_1"}
+
+
+def checked_heads(log, reference, driver, available, tuned):
+    library = (reference / "libinfinilm_nt_biv150.so").resolve(strict=True)
+    current = json.loads(library.with_name("link.json").read_text())
+    if (current["library"] != sha(library) or current["tiles"]["delta"] != "128_1"
+            or tuned.get("step") != current["tuned"]["step"] or tuned["step"].get("1") != "ix5_rstep_1_1"):
+        raise ValueError("changed step or convolution reference")
+    manifests = {sha(folder.parent / "manifest.json") for key, (folder, _) in available.items()
+                 if key.startswith(("ix5_headconv1_", "ix5_headstep1_"))}
+    if len(manifests) != 1:
+        raise ValueError("expected paired head kernels from one build")
+    return head_statistics(read(log), previous=current["library"], probes=manifests.pop(), driver=sha(driver))
