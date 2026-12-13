@@ -235,6 +235,66 @@ class Tuning(unittest.TestCase):
         with self.assertRaises(ValueError):
             load()
 
+    def test_measured_picks_and_steps(self):
+        base, router, step, joint = "ix5_vector_0_1", "ix5_first_10_1", "ix5_rstep_8_1", "ix5_rjoint_128_4"
+        for name in (base, router, step, joint):
+            d = self.root / name
+            d.mkdir()
+            (d / "probe.so").write_text(name)
+            (d / (name + ".cpp")).write_text("// test")
+            self.available[name] = d, sha(d / "probe.so")
+
+        def times(n, ref, candidate):
+            return dict(rows=n, rotating={ref: 6., candidate: 5.}, reused={ref: 4., candidate: 4.},
+                        winner=candidate, ratio=1.2)
+
+        route = dict(probes=self.digest, base=base, router=self.available[base][1])
+        checked = [[n, "random"] for n in (1, 3, 16, 37, 129)]
+        checked += [[16, mode] for mode in ("ties", "extreme", "invalid")]
+        checked += [[512, "random"], [1024, "ties"], [16384, "random"]]
+        routes = [times(n, base, router) for n in (1, 16, 32, 128, 512, 1024, 16384)]
+        picks = {str(row["rows"]): router for row in routes}
+        selected = dict(complete=True, rejected=[], max_abs={router: 0.}, picks=picks)
+
+        def pick_log():
+            return self.log(route, *(dict(checked=v) for v in checked), *routes, selected)
+
+        start = dict(probes=self.digest, experts="known")
+        edges = [[n, alias, "normal"] for n in (1, 3, 7, 16) for alias in (False, True)]
+        edges += [[4, True, mode] for mode in ("reset", "no_change", "zeros", "small", "extreme", "invalid")]
+        rows = [times(n, "base", step) for n in (1, 16)]
+        chosen = dict(complete=True, rejected=[joint], max_abs={step: [.002, .001]},
+                      step={"1": step, "16": step})
+
+        def step_log():
+            return self.log(start, *(dict(edge=v, checked=True) for v in edges), dict(rejected_tile=joint),
+                            *rows, chosen)
+
+        def load():
+            return read_profiles([step_log(), pick_log()], self.available, "known")
+
+        table = load()
+        self.assertEqual(table, {"picks": picks, "step": chosen["step"]})
+        code = self.emit(table)
+        self.assertIn("launch_" + step, code)
+        self.assertIn("launch_" + router, code)
+        self.assertNotIn("launch_" + joint, code)
+        self.assertIn("nullptr, launch_" + joint, self.emit({"step": {"1": joint}}))
+        for invalid in ({"step": {"3": step}}, {"picks": {"16": step}}, {"step": {"1": router}}):
+            with self.assertRaises(ValueError):
+                self.emit(invalid)
+        for obj, key, val in ((chosen, "rejected", []), (rows[0], "ratio", 2.),
+                              (rows[1]["reused"], step, 4.2), (routes[2]["rotating"], base, float("nan")),
+                              (selected["max_abs"], router, .01), (route, "router", "other"),
+                              (start, "experts", "wrong")):
+            old, obj[key] = obj[key], val
+            with self.assertRaises(ValueError):
+                load()
+            obj[key] = old
+        checked.pop()
+        with self.assertRaises(ValueError):
+            load()
+
     def test_bad_layout(self):
         add, mm, join, other, prep, scan, gate, down = self.available
         for invalid in ({"sliced": {"dense_16_2048_512": [mm, other]}},

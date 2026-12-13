@@ -193,6 +193,8 @@ def main():
         if args.profiles is not None:
             from biv150_tuning import emit_tuning, read_profiles
             tuned = read_profiles(args.profiles, available, digest(args.base / "libinfinilm_nt_experts.so"))
+            if tuned.get("picks") and variants["vector"] != "0_1":
+                raise ValueError("wrong router baseline for first-index profiles")
             if tuned.get("gemv") and (not small or small.get("shared_1") != "ix5_sharedv_32_2"):
                 raise ValueError("mismatched shared branch for single-row expert profile")
             emit_tuning(header, tuned, available, sources, split)

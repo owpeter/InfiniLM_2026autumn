@@ -1,7 +1,7 @@
 #include "nt_ix_final_norm.hpp"
 #ifdef INFINILM_NT_IX_TUNED
 #include "nt_ix_tuned.h"
-#ifdef INFINILM_NT_IX_BLOCK
+#if defined(INFINILM_NT_IX_BLOCK) || defined(INFINILM_NT_IX_STEP)
 #include <cstdio>
 #include <mutex>
 #endif
@@ -469,6 +469,45 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
                 throw std::invalid_argument("recurrent delta Runtime/tensor device mismatch");
             }
         }
+#if defined(INFINILM_NT_IX_STEP) && defined(INFINILM_NT_IX_HEADS)
+        // decode_g is produced exclusively by the contiguous TP8 packed
+        // convolution above, with INT32 state descriptors on this device.
+        if (decode_g && runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
+            && !runtime.isGraphRecording() && local_num_key_heads_ == 2 && local_num_value_heads_ == 4
+            && key_head_dim_ == 128 && value_head_dim_ == 128 && ix_step_mode(seq_len)) {
+            using namespace infinilm::runtime;
+            const auto valid = [&](const Tensor &t, DataType dtype, size_t count) {
+                return t && t->device() == device_ && t->dtype() == dtype
+                    && t->is_contiguous() && t->numel() == count;
+            };
+            if (valid(conv_qkv, DataType::kBFloat16, seq_len * 1024)
+                && valid(g, DataType::kFloat32, seq_len * 4) && valid(beta, DataType::kFloat32, seq_len * 4)
+                && valid(z, DataType::kBFloat16, seq_len * 512) && norm_->eps() > 0
+                && valid(norm_->weight(), DataType::kBFloat16, 128)
+                && valid(delta_initial_indices, DataType::kInt32, seq_len)
+                && valid(delta_final_indices, DataType::kInt32, seq_len)
+                && ssm_state->ndim() == 4 && ssm_state->size(0) && ssm_state->size(1) == 4
+                && ssm_state->size(2) == 128 && ssm_state->size(3) == 128
+                && valid(ssm_state, DataType::kBFloat16, ssm_state->size(0) * 65536)) {
+                auto gated = Tensor::empty(runtime, z->shape(), z->dtype());
+                const int rc = ix_step(runtime.stream(), seq_len, ssm_state->size(0), static_cast<float>(norm_->eps()),
+                                       conv_qkv->data(), g->data(), beta->data(), ssm_state->data(),
+                                       delta_initial_indices->data(), delta_final_indices->data(), z->data(),
+                                       norm_->weight()->data(), delta_out->data(), gated->data());
+                if (rc) throw std::runtime_error("packed DeltaNet step failed: " + std::to_string(rc));
+                static std::once_flag reported;
+                std::call_once(reported, [=] {
+                    std::fprintf(stderr, "[ix-step] active %llu mode %d\n",
+                                 static_cast<unsigned long long>(seq_len), ix_step_mode(seq_len));
+                });
+                INFINILM_TRACE_OP(NineToothedDeltaStep, gated);
+#ifdef INFINILM_NT_IX_PEER_NORM
+                if (adjacent) return adjacent->project(runtime, *out_proj_, gated);
+#endif
+                return out_proj_->forward(runtime, gated);
+            }
+        }
+#endif
         infinilm::execution::submit<infini::ops::RecurrentGatedDeltaRule>(
             runtime, infinilm::execution::RecordingPolicy::HostOnly,
             infini::ops::RecurrentGatedDeltaRule::DefaultConfig(runtime.device().type()),

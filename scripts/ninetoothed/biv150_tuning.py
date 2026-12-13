@@ -79,6 +79,63 @@ def block_tiles(records):
     return table
 
 
+def dispatch_tiles(records, group, available, experts):
+    """Require the full edge matrix and both address patterns for every enabled shape."""
+    first, report = records[0], records[-1]
+    if group == "step":
+        base = "base"
+        shapes = [1, 16]
+        checked = [[n, alias, "normal"] for n in (1, 3, 7, 16) for alias in (False, True)]
+        checked += [[4, True, mode] for mode in ("reset", "no_change", "zeros", "small", "extreme", "invalid")]
+        edges = [r.get("edge") for r in records if r.get("checked") is True]
+        if not experts or first["experts"] != experts:
+            raise ValueError("gated norm baseline mismatch")
+        families = ("ix5_rstep_", "ix5_rjoint_")
+    else:
+        base = "ix5_vector_0_1"
+        shapes = [1, 16, 32, 128, 512, 1024, 16384]
+        checked = [[n, "random"] for n in (1, 3, 16, 37, 129)]
+        checked += [[16, mode] for mode in ("ties", "extreme", "invalid")]
+        checked += [[512, "random"], [1024, "ties"], [16384, "random"]]
+        edges = [r["checked"] for r in records if "checked" in r]
+        if first["base"] != base or first["router"] != available[base][1]:
+            raise ValueError("reference router mismatch")
+        families = ("ix5_first_", "ix5_expanded_")
+    rows = [r for r in records if "rows" in r]
+    if edges != checked or [r["rows"] for r in rows] != shapes:
+        raise ValueError("incomplete dispatch checks")
+    rejected = set(report["rejected"])
+    if rejected != {r["rejected_tile"] for r in records if "rejected_tile" in r}:
+        raise ValueError("missing rejection")
+    candidates = {name for name, (folder, _) in available.items()
+                  if name.startswith(families) and sha(folder.parent / "manifest.json") == first["probes"]}
+    if not candidates or not rejected.issubset(candidates):
+        raise ValueError("wrong probe set")
+    for key in candidates - rejected:
+        error = report["max_abs"][key]
+        if group == "step":
+            if len(error) != 2 or not all(math.isfinite(e) and e >= 0 for e in error):
+                raise ValueError("invalid step accuracy")
+        elif not 0 <= error <= 4.2e-6:
+            raise ValueError("invalid router accuracy")
+    result = {}
+    for row in rows:
+        cold, hot = row["rotating"], row["reused"]
+        if (cold.keys() != hot.keys() or set(cold) != (candidates - rejected) | {base}
+                or not all(math.isfinite(t) and t > 0 for times in (cold, hot) for t in times.values())):
+            raise ValueError("invalid address rotation measurements")
+        safe = [k for k in cold if all(times[k] <= times[base] * 1.02 for times in (cold, hot))]
+        winner = min(safe, key=cold.get)
+        ratio = cold[base] / cold[winner]
+        if row["winner"] != winner or not math.isclose(row["ratio"], ratio, rel_tol=1e-9):
+            raise ValueError("unverified kernel selection")
+        if ratio > 1.05:
+            result[str(row["rows"])] = winner
+    if report[group] != result:
+        raise ValueError("dispatch mismatch")
+    return result
+
+
 def read_profiles(paths, available, experts=None):
     schedules = {}
     for path in paths:
@@ -86,7 +143,11 @@ def read_profiles(paths, available, experts=None):
         if not records or not records[-1].get("complete"):
             raise ValueError(f"missing validation summary in {path}")
         report = records[-1]
-        if "new" in records[0] and "rejected" in report:
+        if "step" in report or "picks" in report:
+            group = "step" if "step" in report else "picks"
+            choices = dispatch_tiles(records, group, available, experts)
+            identity = records[0]["probes"]
+        elif "new" in records[0] and "rejected" in report:
             group, choices = "blocks", block_tiles(records)
             identity = records[0]["new"]
             if sha(available["ix5_dprep_1_1"][0].parent / "manifest.json") != records[0]["old"]:
@@ -190,7 +251,8 @@ def emit_tuning(header, schedules, available, sources, split):
             bound.add(name)
         return int(fields[2])
 
-    if set(schedules) - {"wide", "sliced", "staged", "addnorm", "vocab", "norm_range", "stage_range", "gemv", "blocks"}:
+    if set(schedules) - {"wide", "sliced", "staged", "addnorm", "vocab", "norm_range", "stage_range", "gemv",
+                            "blocks", "step", "picks"}:
         raise ValueError("unknown tuning group")
     for op, name in sorted(schedules.get("wide", {}).items()):
         if op not in ("gate", "down"):
@@ -266,6 +328,25 @@ def emit_tuning(header, schedules, available, sources, split):
             raise ValueError(f"invalid blocked scan {tag}")
         blocks.append((batch, tokens, factor, scan))
 
+    steps, picks = [], []
+    for tag, name in sorted(schedules.get("step", {}).items()):
+        n = int(tag)
+        if n not in (1, 16):
+            raise ValueError(tag)
+        if name.startswith("ix5_rjoint_") and bind(name, "rjoint") == 128:
+            steps.append((n, "nullptr", f"launch_{name}"))
+        elif name.startswith("ix5_rstep_") and bind(name, "rstep") in (1, 2, 4, 8, 16, 32, 64):
+            steps.append((n, f"launch_{name}", "nullptr"))
+        else:
+            raise ValueError("unrecognized step kernel")
+    for tag, name in sorted(schedules.get("picks", {}).items()):
+        n = int(tag)
+        if n not in (1, 16, 32, 128, 512, 1024, 16384) or not (
+                (name.startswith("ix5_first_") and bind(name, "first") in (0, 10))
+                or (name.startswith("ix5_expanded_") and bind(name, "expanded") == 10)):
+            raise ValueError("unrecognized router kernel")
+        picks.append((n, name))
+
     vocab = []
     for tag, (start, finish) in sorted(schedules.get("vocab", {}).items()):
         width = bind(start, "shard")
@@ -277,7 +358,7 @@ def emit_tuning(header, schedules, available, sources, split):
 
     emit("#define INFINILM_IX_TUNED_LINKED 1")
     for f, n in (("Norm", 5), ("Parts", 3), ("Combine", 2), ("Prepare", 6), ("Scan", 11),
-                 ("Factor", 7), ("Chunk", 12)):
+                 ("Factor", 7), ("Chunk", 12), ("Step", 7), ("Joint", 10), ("Pick", 5)):
         emit(f"using {f}Fn = NineToothedResult (*)(NineToothedStream" + ", NineToothedTensor" * n + ");")
     emit("struct Sliced { unsigned parts; PartsFn mm; CombineFn sum; };")
     emit("struct Staged { PrepareFn prep; ScanFn scan; };")
@@ -302,6 +383,15 @@ def emit_tuning(header, schedules, available, sources, split):
     for n, t, factor, scan in blocks:
         emit(f"    if (n == {n} && t == {t}) return {{launch_{factor}, launch_{scan}}};")
     emit("    return {};\n}")
+    emit("struct DecodeStep { StepFn step; JointFn joint; };")
+    emit("inline DecodeStep step_fn(unsigned long long n) {")
+    for n, step, joint in steps:
+        emit(f"    if (n == {n}) return {{{step}, {joint}}};")
+    emit("    return {};\n}")
+    emit("inline PickFn pick_fn(unsigned long long n) {")
+    for n, name in picks:
+        emit(f"    if (n == {n}) return launch_{name};")
+    emit("    return nullptr;\n}")
     emit("struct Vocab { unsigned parts; CombineFn shard; CombineFn resolve; };")
     emit("inline Vocab vocab_fn(unsigned long long n) {")
     for n, parts, start, finish in vocab:

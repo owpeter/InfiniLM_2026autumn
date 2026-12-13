@@ -153,6 +153,9 @@ target("_infinilm")
                     if os.getenv("INFINILM_NT_IX_BLOCK") == "1" then
                         add_defines("INFINILM_NT_IX_BLOCK")
                     end
+                    if os.getenv("INFINILM_NT_IX_STEP") == "1" then
+                        add_defines("INFINILM_NT_IX_STEP")
+                    end
                     if os.getenv("INFINILM_NT_IX_RANK_MAX") == "1" then
                         add_defines("INFINILM_NT_IX_RANK_MAX")
                     end

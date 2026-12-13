@@ -38,6 +38,11 @@ extern "C" int ix_route(void *stream, Count n, const void *packed,
                        void *ids, void *activated, void *logit, void *scores, int mode) {
     if (!n || n > 16384 || !packed || !ids || !activated || !logit || !scores) return -1;
     auto route = mode == 2 ? ix5_vector : mode == 1 ? ix5_router : launch_infinilm_packed_shared_router;
+#ifdef INFINILM_IX_TUNED_LINKED
+    if (mode == 2) {
+        if (auto tuned = pick_fn(n)) route = tuned;
+    }
+#endif
     return route(stream, view(packed, n, 672), view(ids, n, 10), view(activated, n, 64),
                  view(logit, n, 1), view(scores, n, 10));
 }
@@ -325,6 +330,32 @@ extern "C" int ix_sliced(void *stream, Count d, Count k, const void *x, const vo
     if (fn.mm(stream, view(x, 16, k), view(w, d, k), p)) return -2;
     return fn.sum(stream, p, view(out, 16, d)) ? -3 : 0;
 }
+
+#ifdef INFINILM_IX_HEADS_LINKED
+extern "C" int ix_step_mode(Count batch) {
+    auto op = step_fn(batch);
+    return op.joint ? 2 : (op.step ? 1 : 0);
+}
+
+extern "C" int ix_step(void *stream, Count batch, Count slots, float eps, const void *packed,
+                       const void *g, const void *beta, void *state, const void *start, const void *end,
+                       const void *z, const void *weight, void *scratch, void *out) {
+    const auto op = step_fn(batch);
+    if ((!op.joint && !op.step) || !slots || !packed || !g || !beta || !state || !start || !end
+        || !z || !weight || !out || !(eps > 0) || (op.step && !scratch)) return -1;
+    double scalar = eps;
+    if (op.joint) {
+        return op.joint(stream, view(packed, batch, 1024), view(g, batch, 4), view(beta, batch, 4),
+                        view(state, slots, 4, 128, 128), view(start, batch), view(end, batch),
+                        view(z, batch, 4, 128), view(weight, 128), view(&scalar, 1), view(out, batch, 4, 128));
+    }
+    const auto rc = op.step(stream, view(packed, batch, 1024), view(g, batch, 4), view(beta, batch, 4),
+                            view(state, slots, 4, 128, 128), view(start, batch), view(end, batch),
+                            view(scratch, batch, 4, 128));
+    if (rc) return rc;
+    return ix_gated(stream, batch * 4, eps, scratch, z, weight, out);
+}
+#endif
 
 extern "C" Count ix_block_size(Count batch, Count tokens) {
     return block_fn(batch, tokens).prep ? 144 * tokens : 0;
