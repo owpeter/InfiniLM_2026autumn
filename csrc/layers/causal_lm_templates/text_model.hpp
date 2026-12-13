@@ -15,8 +15,15 @@
 #include <memory>
 #include <stdexcept>
 #include <utility>
+#include <type_traits>
 
 namespace infinilm::layers::causal_lm_templates {
+#ifdef INFINILM_NT_IX_PEER_NORM
+template<class Layer, class = void>
+struct HasSingleTp8 : std::false_type {};
+template<class Layer>
+struct HasSingleTp8<Layer, std::void_t<decltype(&Layer::forward_single_tp8)>> : std::true_type {};
+#endif
 
 /**
  * @brief Text model architecture (without language modeling head).
@@ -134,6 +141,13 @@ private:
         const infinilm::runtime::Tensor &positions,
         infinilm::runtime::Tensor hidden_states,
         infinilm::global_state::ForwardContext &forward_context) const {
+#ifdef INFINILM_NT_IX_PEER_NORM
+        if constexpr (HasSingleTp8<DecoderLayer>::value) {
+            if (is_first_pp_stage() && is_last_pp_stage() && !layers_.empty() && norm_ &&
+                DecoderLayer::forward_single_tp8(layers_, *norm_, positions, hidden_states, forward_context))
+                return hidden_states;
+        }
+#endif
         infinilm::runtime::Tensor residual;
         // PP sends an already-rounded sum; retain the interior layer's
         // residual-present normalization path at the receiving stage.

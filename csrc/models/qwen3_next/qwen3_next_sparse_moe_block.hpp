@@ -10,6 +10,7 @@
 #include <memory>
 
 namespace infinilm::models::qwen3_next {
+struct IxFinalNorm;
 
 class Qwen3NextSharedExpert : public infinilm::weights::ModelWeights {
     friend class Qwen3NextSparseMoeBlock;
@@ -50,7 +51,8 @@ public:
                             const layers::moe::EPConfig &ep_config);
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
-                                      const infinilm::runtime::Tensor &hidden_states) const;
+                                      const infinilm::runtime::Tensor &hidden_states,
+                                      IxFinalNorm *adjacent = nullptr) const;
 
 protected:
     std::shared_ptr<infinilm::layers::moe::TopKRouter> gate_;

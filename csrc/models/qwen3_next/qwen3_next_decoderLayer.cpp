@@ -1,4 +1,8 @@
 #include "qwen3_next_decoderLayer.hpp"
+#include "nt_ix_final_norm.hpp"
+#include "../../layers/moe/ep/ep_config.hpp"
+#include "execution/graph/graph.hpp"
+#include <cstdlib>
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "runtime/runtime.hpp"
 #include <exception>
@@ -26,6 +30,12 @@ Qwen3NextDecoderLayer::Qwen3NextDecoderLayer(
     const double rms_norm_eps = model_config->get<double>("rms_norm_eps");
     const auto layer_types = model_config->get<std::vector<std::string>>("layer_types");
     layer_type_ = layer_types.at(layer_idx);
+#ifdef INFINILM_NT_IX_PEER_NORM
+    if (rank_info.tp_size == 8 && hidden_size == 2048 && ep_config.backend == layers::moe::EPBackend::Disabled &&
+        ep_config.ep_size == 1 &&
+        rank_info.device.type() == infinilm::runtime::Device::Type::kIluvatar)
+        single_comm_ = rank_info.comm;
+#endif
     if (layer_type_ != "linear_attention" && layer_type_ != "full_attention") {
         throw std::invalid_argument("Qwen3NextDecoderLayer: unsupported layer_type");
     }
@@ -79,4 +89,49 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Qwen3NextDecode
     return std::make_tuple(hidden_states, residual);
 }
 
+#ifdef INFINILM_NT_IX_PEER_NORM
+bool Qwen3NextDecoderLayer::forward_single_tp8(
+    const std::vector<std::shared_ptr<Qwen3NextDecoderLayer>> &stack,
+    const layers::RMSNorm &last, const infinilm::runtime::Tensor &positions,
+    infinilm::runtime::Tensor &hidden, infinilm::global_state::ForwardContext &context) {
+    static const bool enabled = [] {
+        const char *s = std::getenv("INFINILM_IX_SUM_NORM");
+        return s && std::string(s) == "1";
+    }();
+    if (!enabled || stack.empty() || !stack.front()->single_comm_ || !hidden || hidden->numel() != 2048 ||
+        hidden->ndim() != 3 || hidden->size(2) != 2048 || !hidden->is_contiguous() ||
+        hidden->dtype() != infinilm::runtime::DataType::kBFloat16) return false;
+    auto &runtime = context.require_runtime();
+    runtime.assertOwnerThread();
+    if (runtime.device() != hidden->device() || runtime.isGraphRecording() ||
+        runtime.graphCaptureState() != infinilm::execution::graph::GraphManager::CaptureState::kInactive)
+        return false;
+    for (const auto &layer : stack) {
+        if (layer->single_comm_ != stack.front()->single_comm_ ||
+            layer->input_layernorm_->weight()->device() != runtime.device() ||
+            layer->post_attention_layernorm_->weight()->device() != runtime.device()) return false;
+    }
+    // The first norm has no residual. All later norms consume the immediately
+    // preceding sum, including the last model norm. Fallback stays local to
+    // that pair when a layer uses a generic projection or native collective.
+    infinilm::runtime::Tensor residual;
+    stack.front()->input_layernorm_->forward_inplace(runtime, hidden, residual);
+    for (size_t i = 0; i < stack.size(); ++i) {
+        const auto &layer = *stack[i];
+        IxFinalNorm post{*layer.post_attention_layernorm_, residual, layer.single_comm_};
+        if (layer.linear_attn_) {
+            hidden = layer.linear_attn_->forward(hidden, context, &post);
+        } else {
+            hidden = layer.self_attn_->forward(positions, hidden, context, &post);
+        }
+        post.finish(runtime, hidden);
+
+        const auto &following = i + 1 == stack.size() ? last : *stack[i + 1]->input_layernorm_;
+        IxFinalNorm next{following, residual, layer.single_comm_};
+        hidden = layer.mlp_->forward(runtime, hidden, &next);
+        next.finish(runtime, hidden);
+    }
+    return true;
+}
+#endif
 } // namespace infinilm::models::qwen3_next

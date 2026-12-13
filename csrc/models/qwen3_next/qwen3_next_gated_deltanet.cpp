@@ -1,3 +1,4 @@
+#include "nt_ix_final_norm.hpp"
 #ifdef INFINILM_NT_IX_TUNED
 #include "nt_ix_tuned.h"
 #endif
@@ -327,7 +328,8 @@ void Qwen3NextGatedDeltaNet::process_weights_after_loading(infinilm::runtime::Ru
 
 infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
     const infinilm::runtime::Tensor &hidden_states,
-    const infinilm::global_state::ForwardContext &forward_context) const {
+    const infinilm::global_state::ForwardContext &forward_context,
+    [[maybe_unused]] IxFinalNorm *adjacent) const {
 
     if (!forward_context.runtime) {
         throw std::invalid_argument("Qwen3NextGatedDeltaNet forward requires its worker Runtime");
@@ -607,6 +609,9 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             norm_->weight()->data(), gated->data());
         if (rc != 0) throw std::runtime_error("NineToothed gated normalization launch failed: " + std::to_string(rc));
         INFINILM_TRACE_OP(NineToothedDeltaGatedNorm, gated);
+#ifdef INFINILM_NT_IX_PEER_NORM
+        if (adjacent) return adjacent->project(runtime, *out_proj_, gated);
+#endif
         return out_proj_->forward(runtime, gated);
     }
 #endif

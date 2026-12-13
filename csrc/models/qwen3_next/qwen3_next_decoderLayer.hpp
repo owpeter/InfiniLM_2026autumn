@@ -7,6 +7,7 @@
 #include "qwen3_next_sparse_moe_block.hpp"
 #include <string>
 #include <tuple>
+#include <vector>
 
 namespace infinilm::models::qwen3_next {
 
@@ -24,6 +25,13 @@ public:
                                                                              infinilm::runtime::Tensor &residual,
                                                                              infinilm::global_state::ForwardContext &forward_context);
 
+#ifdef INFINILM_NT_IX_PEER_NORM
+    static bool forward_single_tp8(const std::vector<std::shared_ptr<Qwen3NextDecoderLayer>> &stack,
+                                   const layers::RMSNorm &last, const infinilm::runtime::Tensor &positions,
+                                   infinilm::runtime::Tensor &hidden,
+                                   infinilm::global_state::ForwardContext &context);
+#endif
+
     size_t layer_idx() const { return layer_idx_; }
 
 protected:
@@ -34,6 +42,9 @@ protected:
     std::shared_ptr<Qwen3NextSparseMoeBlock> mlp_;
 
 private:
+#ifdef INFINILM_NT_IX_PEER_NORM
+    infinicclComm_t single_comm_ = nullptr;
+#endif
     size_t layer_idx_;
     std::string layer_type_;
 };

@@ -20,6 +20,12 @@ namespace infinilm::engine::distributed {
 void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
                 const infinilm::runtime::Tensor &input, infinicclRedOp_t op,
                 infinicclComm_t communicator);
+#ifdef INFINILM_NT_IX_PEER_NORM
+// False means nothing was submitted. A partial collective must never be retried.
+bool try_sum_norm_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor row,
+                   infinilm::runtime::Tensor residual, const infinilm::runtime::Tensor &weight,
+                   float epsilon, infinicclComm_t communicator);
+#endif
 #ifdef INFINILM_NT_IX_SCORES
 void gather_model_scores_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
                           const infinilm::runtime::Tensor &input, infinicclComm_t communicator);

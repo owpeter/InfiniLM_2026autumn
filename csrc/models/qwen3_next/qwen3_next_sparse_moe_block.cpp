@@ -1,3 +1,4 @@
+#include "nt_ix_final_norm.hpp"
 #include "qwen3_next_sparse_moe_block.hpp"
 #include "../../layers/mlp/fused_activation.hpp"
 #include "../../layers/moe/ep/ep_config.hpp"
@@ -165,7 +166,8 @@ void Qwen3NextSparseMoeBlock::process_weights_after_loading(infinilm::runtime::R
 }
 
 infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Runtime &runtime,
-                                                           const infinilm::runtime::Tensor &hidden_states) const {
+                                                           const infinilm::runtime::Tensor &hidden_states,
+                                                           [[maybe_unused]] IxFinalNorm *adjacent) const {
     ASSERT(hidden_states->ndim() == 3);
 
     auto shape = hidden_states->shape();
@@ -249,6 +251,13 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
             }
 #endif
             INFINILM_TRACE_OP(NineToothedLocalExperts, mixed);
+#ifdef INFINILM_NT_IX_PEER_NORM
+            if (adjacent && adjacent->comm == local_comm_) {
+                auto result = mixed->view(shape);
+                adjacent->reduce(runtime, result);
+                return result;
+            }
+#endif
             engine::distributed::allreduce_(runtime, mixed, mixed, infinicclSum, local_comm_);
             return mixed->view(shape);
         }

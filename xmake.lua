@@ -163,6 +163,9 @@ target("_infinilm")
             end
             if os.getenv("INFINILM_NT_IX_PEER") == "1" then
                 add_defines("INFINILM_NT_IX_PEER")
+                if os.getenv("INFINILM_NT_IX_SUM_NORM") == "1" then
+                    add_defines("INFINILM_NT_IX_PEER_NORM")
+                end
                 add_links("infinilm_nt_peer")
                 if os.getenv("INFINILM_NT_IX_SCORES") == "1" then
                     add_defines("INFINILM_NT_IX_SCORES")

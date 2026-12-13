@@ -1,3 +1,4 @@
+#include "nt_ix_final_norm.hpp"
 #ifdef INFINILM_NT_IX_HEADS
 #include "nt_ix_heads.h"
 #endif
@@ -80,11 +81,12 @@ Qwen3NextAttention::Qwen3NextAttention(
 
 infinilm::runtime::Tensor Qwen3NextAttention::forward(const infinilm::runtime::Tensor &positions,
                                                       const infinilm::runtime::Tensor &hidden_states,
-                                                      infinilm::global_state::ForwardContext &forward_context) const {
+                                                      infinilm::global_state::ForwardContext &forward_context,
+                                                      [[maybe_unused]] IxFinalNorm *adjacent) const {
     if (::infinilm::backends::AttentionBackend::STATIC_ATTN == attention_backend_) {
         return forward_static_(positions, hidden_states, forward_context);
     }
-    return forward_paged_(positions, hidden_states, forward_context);
+    return forward_paged_(positions, hidden_states, forward_context, adjacent);
 }
 
 infinilm::runtime::Tensor Qwen3NextAttention::forward_static_(const infinilm::runtime::Tensor &position_ids,
@@ -151,7 +153,8 @@ infinilm::runtime::Tensor Qwen3NextAttention::forward_static_(const infinilm::ru
 
 infinilm::runtime::Tensor Qwen3NextAttention::forward_paged_(const infinilm::runtime::Tensor &position_ids,
                                                              const infinilm::runtime::Tensor &hidden_states,
-                                                             infinilm::global_state::ForwardContext &forward_context) const {
+                                                             infinilm::global_state::ForwardContext &forward_context,
+                                                             [[maybe_unused]] IxFinalNorm *adjacent) const {
     auto &runtime = forward_context.require_runtime();
     auto hidden_states_mutable = hidden_states;
     auto shape = hidden_states->shape();
@@ -208,6 +211,9 @@ infinilm::runtime::Tensor Qwen3NextAttention::forward_paged_(const infinilm::run
                 if (ix_attngate(runtime.stream(), seq_len, q_proj_out->data(), a->data(), gated->data()))
                     throw std::runtime_error("NineToothed attention gate launch failed");
                 INFINILM_TRACE_OP(NineToothedAttentionGate, gated);
+#ifdef INFINILM_NT_IX_PEER_NORM
+                if (adjacent) return adjacent->project(runtime, *o_proj_, gated);
+#endif
                 return o_proj_->forward(runtime, gated);
             }
             // The attention backend has already populated KV. Do not run it twice.

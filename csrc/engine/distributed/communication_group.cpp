@@ -466,6 +466,45 @@ void initializeCommunicators(infinilm::runtime::Device::Type device_type,
 
 } // namespace
 
+#ifdef INFINILM_NT_IX_PEER_NORM
+bool try_sum_norm_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor row,
+                   infinilm::runtime::Tensor residual, const infinilm::runtime::Tensor &weight,
+                   float epsilon, infinicclComm_t communicator) {
+    using namespace infinilm::runtime;
+    runtime.assertOwnerThread();
+    if (!communicator || runtime.device().type() != Device::Type::kIluvatar ||
+        runtime.isGraphRecording() ||
+        runtime.graphCaptureState() != infinilm::execution::graph::GraphManager::CaptureState::kInactive)
+        return false;
+    for (const auto &t : {row, residual, weight}) {
+        if (!t || t->device() != runtime.device() || t->dtype() != DataType::kBFloat16 ||
+            t->numel() != 2048 || !t->is_contiguous() || !t->ndim() || t->size(t->ndim() - 1) != 2048)
+            return false;
+    }
+    if (row->shape() != residual->shape() || row->data() == residual->data() ||
+        row->data() == weight->data() || residual->data() == weight->data()) return false;
+    auto &ctx = peerState();
+    std::shared_lock<std::shared_mutex> lock(ctx.mutex);
+    if (!ctx.context || ctx.single.variant < 0) return false;
+    const auto found = std::find(ctx.comm.begin(), ctx.comm.end(), communicator);
+    if (found == ctx.comm.end()) return false;
+    const int rank = static_cast<int>(found - ctx.comm.begin());
+    if (ctx.device[rank] != runtime.device().index())
+        throw std::logic_error("BI-V150 sum-norm communicator/device mismatch");
+    auto *skip = residual->data();
+    auto *scale = weight->data();
+    submitNow(runtime, row, row,
+              [=, context = ctx.context, stripes = ctx.single.stripes](const void *, void *dst, void *stream) {
+                  if (ix_peer_sum_norm(context, rank, stream, dst, skip, scale, epsilon, stripes))
+                      std::_Exit(86);
+                  return infinicclSuccess;
+              });
+    static std::once_flag reported;
+    std::call_once(reported, [] { std::fprintf(stderr, "[ix-sum-norm] active 2048\n"); });
+    return true;
+}
+#endif
+
 void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
                 const infinilm::runtime::Tensor &input, infinicclRedOp_t op,
                 infinicclComm_t communicator) {

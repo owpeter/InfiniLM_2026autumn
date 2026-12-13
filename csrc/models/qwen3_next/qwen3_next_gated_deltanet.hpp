@@ -9,6 +9,7 @@ struct ForwardContext;
 }
 
 namespace infinilm::models::qwen3_next {
+struct IxFinalNorm;
 class Qwen3NextCausalConv1D : public infinilm::weights::ModelWeights {
 protected:
     infinilm::runtime::Device device_;
@@ -63,7 +64,8 @@ public:
                            const layers::moe::EPConfig &ep_config);
 
     infinilm::runtime::Tensor forward(const infinilm::runtime::Tensor &hidden_states,
-                                      const infinilm::global_state::ForwardContext &forward_context) const;
+                                      const infinilm::global_state::ForwardContext &forward_context,
+                                      IxFinalNorm *adjacent = nullptr) const;
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
 
 private:

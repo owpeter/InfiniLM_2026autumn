@@ -6,6 +6,7 @@
 #include "../../layers/common_modules.hpp"
 
 namespace infinilm::models::qwen3_next {
+struct IxFinalNorm;
 
 class Qwen3NextAttention : public infinilm::weights::ModelWeights {
 protected:
@@ -29,7 +30,8 @@ public:
 
     infinilm::runtime::Tensor forward(const infinilm::runtime::Tensor &positions,
                                       const infinilm::runtime::Tensor &hidden_states,
-                                      infinilm::global_state::ForwardContext &forward_context) const;
+                                      infinilm::global_state::ForwardContext &forward_context,
+                                      IxFinalNorm *adjacent = nullptr) const;
 
     size_t layer_idx() const { return layer_idx_; }
     size_t num_heads() const { return num_attention_heads_; }
@@ -43,7 +45,8 @@ protected:
                                               infinilm::global_state::ForwardContext &forward_context) const;
     infinilm::runtime::Tensor forward_paged_(const infinilm::runtime::Tensor &position_ids,
                                              const infinilm::runtime::Tensor &hidden_states,
-                                             infinilm::global_state::ForwardContext &forward_context) const;
+                                             infinilm::global_state::ForwardContext &forward_context,
+                                             IxFinalNorm *adjacent = nullptr) const;
 
     std::shared_ptr<infinilm::layers::linear::QKVParallelLinear> qkv_proj_;
     std::shared_ptr<infinilm::layers::linear::RowParallelLinear> o_proj_;
