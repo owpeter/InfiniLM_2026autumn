@@ -26,6 +26,7 @@ public:
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
 
 private:
+    friend class Qwen3NextGatedDeltaNet;
     infinilm::weights::Weight weight_;
     infinilm::runtime::DataType weight_dtype_;
     bool postload_failed_ = false;

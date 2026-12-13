@@ -1,4 +1,7 @@
 #include "qwen3_next_gated_deltanet.hpp"
+#ifdef INFINILM_NT_BIV150
+#include "nt_biv150.h"
+#endif
 #ifdef INFINILM_NT_EXPERTS
 #include "nt_expert_epilogue.h"
 #include "../../layers/linear/dense.hpp"
@@ -336,28 +339,66 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
     const auto &mamba_metadata = forward_context.mamba_metadata;
     const bool is_decode = mamba_metadata.input_offsets.value()->shape()[0] - 1 == seq_len;
     infinilm::runtime::Tensor qkv, z, a, b;
-#ifdef INFINILM_NT_EXPERTS
-    if (packed_decode_weight_ && is_decode && batch_size == 1 && seq_len == 1
-        && !runtime.isGraphRecording() && hidden_states->is_contiguous()
-        && hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16) {
-        auto packed = layers::linear::dense_projection(runtime, hidden_states, packed_decode_weight_, std::nullopt);
-        const size_t qkv_width = 2 * local_key_dim_ + local_value_dim_;
-        const size_t a_offset = qkv_width + local_value_dim_;
-        qkv = packed->narrow({{2, 0, qkv_width}})->contiguous(runtime);
-        z = packed->narrow({{2, qkv_width, local_value_dim_}})->contiguous(runtime);
-        a = packed->narrow({{2, a_offset, local_num_value_heads_}});
-        b = packed->narrow({{2, a_offset + local_num_value_heads_, local_num_value_heads_}});
-        INFINILM_TRACE_OP(DeltaNetPackedDecodeProjection, packed);
-    } else
-#endif
-    {
-        qkv = in_proj_qkv_->forward(runtime, hidden_states_mutable);
-        z = in_proj_z_->forward(runtime, hidden_states_mutable);
-        a = in_proj_a_->forward(runtime, hidden_states_mutable);
-        b = in_proj_b_->forward(runtime, hidden_states_mutable);
+    infinilm::runtime::Tensor conv_qkv, decode_g, decode_beta;
+#ifdef INFINILM_NT_BIV150
+    if (packed_decode_weight_ && is_decode && batch_size == 1 && seq_len && seq_len <= 16
+        && ix::enabled(ix::PackedDelta) && !runtime.isGraphRecording() && hidden_states->is_contiguous()
+        && hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16
+        && mamba_metadata.init_state_indices && mamba_metadata.final_state_indices) {
+        using namespace infinilm::runtime;
+        const auto &state = forward_context.conv_state_vec[layer_idx_];
+        const auto &cu = mamba_metadata.input_offsets.value();
+        const auto &first = mamba_metadata.init_state_indices.value();
+        const auto &last = mamba_metadata.final_state_indices.value();
+        const auto &weight = conv1d_->weight_.tensor();
+        const auto &a_log = A_log_.tensor();
+        const auto &bias = dt_bias_.tensor();
+        const auto valid = [&](const Tensor &t, DataType dtype, size_t count) {
+            return t && t->is_contiguous() && t->device() == device_ && t->dtype() == dtype
+                   && t->numel() == count;
+        };
+        if (state && state->ndim() == 3 && state->size(0) > 0 && state->size(1) == 1024
+            && state->size(2) == 3 && valid(state, DataType::kBFloat16, state->size(0) * 3072)
+            && valid(weight, DataType::kBFloat16, 4096) && weight->shape() == Shape{1024, 1, 4}
+            && valid(cu, DataType::kInt32, seq_len + 1)
+            && valid(first, DataType::kInt32, seq_len) && valid(last, DataType::kInt32, seq_len)
+            && valid(a_log, DataType::kBFloat16, 4) && valid(bias, DataType::kBFloat16, 4)) {
+            auto packed = layers::linear::dense_projection(runtime, hidden_states, packed_decode_weight_, std::nullopt);
+            conv_qkv = Tensor::empty(runtime, {1, seq_len, 1024}, DataType::kBFloat16);
+            z = Tensor::empty(runtime, {1, seq_len, 512}, DataType::kBFloat16);
+            decode_g = Tensor::empty(runtime, {seq_len, 1, 4}, DataType::kFloat32);
+            decode_beta = Tensor::empty(runtime, {seq_len, 1, 4}, DataType::kFloat32);
+            const int rc = ix_delta(runtime.stream(), seq_len, state->size(0), packed->data(), weight->data(),
+                state->data(), cu->data(), first->data(), last->data(), a_log->data(), bias->data(),
+                conv_qkv->data(), decode_g->data(), decode_beta->data(), z->data());
+            if (rc) throw std::runtime_error("TP8 DeltaNet convolution and gating: " + std::to_string(rc));
+            INFINILM_TRACE_OP(NineToothedPackedDeltaGate, conv_qkv);
+        }
     }
-
-    auto conv_qkv = this->conv1d_->forward(qkv, forward_context);
+#endif
+    if (!conv_qkv) {
+#ifdef INFINILM_NT_EXPERTS
+        if (packed_decode_weight_ && is_decode && batch_size == 1 && seq_len == 1
+            && !runtime.isGraphRecording() && hidden_states->is_contiguous()
+            && hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16) {
+            auto packed = layers::linear::dense_projection(runtime, hidden_states, packed_decode_weight_, std::nullopt);
+            const size_t qkv_width = 2 * local_key_dim_ + local_value_dim_;
+            const size_t a_offset = qkv_width + local_value_dim_;
+            qkv = packed->narrow({{2, 0, qkv_width}})->contiguous(runtime);
+            z = packed->narrow({{2, qkv_width, local_value_dim_}})->contiguous(runtime);
+            a = packed->narrow({{2, a_offset, local_num_value_heads_}});
+            b = packed->narrow({{2, a_offset + local_num_value_heads_, local_num_value_heads_}});
+            INFINILM_TRACE_OP(DeltaNetPackedDecodeProjection, packed);
+        } else
+#endif
+        {
+            qkv = in_proj_qkv_->forward(runtime, hidden_states_mutable);
+            z = in_proj_z_->forward(runtime, hidden_states_mutable);
+            a = in_proj_a_->forward(runtime, hidden_states_mutable);
+            b = in_proj_b_->forward(runtime, hidden_states_mutable);
+        }
+        conv_qkv = this->conv1d_->forward(qkv, forward_context);
+    }
 
     auto q = conv_qkv->narrow({{2, 0, local_key_dim_}});
     auto k = conv_qkv->narrow({{2, local_key_dim_, local_key_dim_}});
@@ -375,32 +416,35 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             {seq_len, 1, local_num_value_heads_, value_head_dim_},
             {v->stride(1), v->stride(0), static_cast<infinilm::runtime::Stride>(value_head_dim_), 1});
 
-        auto a_heads = a->as_strided(
-            {seq_len, 1, local_num_value_heads_},
-            {a->stride(1), a->stride(0), 1});
-        auto b_heads = b->as_strided(
-            {seq_len, 1, local_num_value_heads_},
-            {b->stride(1), b->stride(0), 1});
-        const auto &gating_A_log = A_log_.tensor();
-        const auto &gating_dt_bias = dt_bias_.tensor();
-        if (!a_heads || a_heads->device() != runtime.device()) {
-            throw std::invalid_argument("gating input device mismatch");
-        }
-        auto g = infinilm::runtime::Tensor::empty(runtime, a_heads->shape(), infinilm::runtime::DataType::kFloat32);
-        auto beta = infinilm::runtime::Tensor::empty(runtime, a_heads->shape(), infinilm::runtime::DataType::kFloat32);
-        const std::array<infinilm::runtime::Tensor, 6> gating_tensors{
-            gating_A_log, a_heads, b_heads, gating_dt_bias, g, beta};
-        for (const auto &gating_tensor : gating_tensors) {
-            if (!gating_tensor || gating_tensor->device() != runtime.device()) {
-                throw std::invalid_argument("gating Runtime/tensor device mismatch");
+        auto g = decode_g;
+        auto beta = decode_beta;
+        if (!g) {
+            auto a_heads = a->as_strided(
+                {seq_len, 1, local_num_value_heads_},
+                {a->stride(1), a->stride(0), 1});
+            auto b_heads = b->as_strided(
+                {seq_len, 1, local_num_value_heads_},
+                {b->stride(1), b->stride(0), 1});
+            const auto &gating_A_log = A_log_.tensor();
+            const auto &gating_dt_bias = dt_bias_.tensor();
+            if (!a_heads || a_heads->device() != runtime.device()) {
+                throw std::invalid_argument("gating input device mismatch");
             }
+            g = infinilm::runtime::Tensor::empty(runtime, a_heads->shape(), infinilm::runtime::DataType::kFloat32);
+            beta = infinilm::runtime::Tensor::empty(runtime, a_heads->shape(), infinilm::runtime::DataType::kFloat32);
+            const std::array<infinilm::runtime::Tensor, 6> gating_tensors{
+                gating_A_log, a_heads, b_heads, gating_dt_bias, g, beta};
+            for (const auto &gating_tensor : gating_tensors) {
+                if (!gating_tensor || gating_tensor->device() != runtime.device()) {
+                    throw std::invalid_argument("gating Runtime/tensor device mismatch");
+                }
+            }
+            infinilm::execution::submit<infini::ops::FusedGatedDeltaNetGating>(
+                runtime, infinilm::execution::RecordingPolicy::HostOnly,
+                infini::ops::FusedGatedDeltaNetGating::DefaultConfig(runtime.device().type()),
+                gating_A_log, a_heads, b_heads, gating_dt_bias, 1.0f, 20.0f, g, beta);
+            INFINILM_TRACE_OP(FusedGatedDeltaNetGating, g);
         }
-        infinilm::execution::submit<infini::ops::FusedGatedDeltaNetGating>(
-            runtime, infinilm::execution::RecordingPolicy::HostOnly,
-            infini::ops::FusedGatedDeltaNetGating::DefaultConfig(runtime.device().type()),
-            gating_A_log, a_heads, b_heads, gating_dt_bias, 1.0f, 20.0f, g, beta);
-        INFINILM_TRACE_OP(FusedGatedDeltaNetGating, g);
-
         const auto &delta_initial_indices = mamba_metadata.init_state_indices.value();
         const auto &delta_final_indices = mamba_metadata.final_state_indices.value();
         delta_out = infinilm::runtime::Tensor::empty(runtime, v_delta->shape(), v_delta->dtype());
