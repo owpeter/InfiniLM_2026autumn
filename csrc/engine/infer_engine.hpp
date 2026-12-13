@@ -52,6 +52,9 @@ public:
     std::vector<std::unordered_map<std::string, infinilm::weights::Weight>> state_dict();
 
     std::vector<std::string> state_dict_keys();
+#ifdef INFINILM_NT_IX_LOAD_ROWS
+    std::unordered_map<std::string, infinilm::runtime::DataType> ix_checkpoint_types();
+#endif
 
     // Run a single forward pass on all workers and return sampled token IDs.
     Output forward(const Input &input);

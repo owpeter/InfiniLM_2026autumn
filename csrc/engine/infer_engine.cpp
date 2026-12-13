@@ -354,6 +354,26 @@ std::vector<std::unordered_map<std::string, infinilm::weights::Weight>> InferEng
     return results;
 }
 
+#ifdef INFINILM_NT_IX_LOAD_ROWS
+std::unordered_map<std::string, infinilm::runtime::DataType> InferEngine::ix_checkpoint_types() {
+    if (workers_.empty()) {
+        throw std::runtime_error("Model object not found.");
+    }
+    // Match Python's comprehension, including the last dtype for duplicate TP
+    // names. Let each worker's temporary Weight map die before visiting the next.
+    std::unordered_map<std::string, infinilm::runtime::DataType> result;
+    for (auto &worker : workers_) {
+        for (const auto &[name, weight] : worker->state_dict()) {
+            if (!weight) {
+                throw std::runtime_error("Unexpected empty checkpoint parameter " + name);
+            }
+            result.insert_or_assign(name, weight->dtype());
+        }
+    }
+    return result;
+}
+#endif
+
 std::vector<std::string> InferEngine::state_dict_keys() {
     if (0 == workers_.size()) {
         throw std::runtime_error(" Model object not found. ");

@@ -122,6 +122,9 @@ target("infinilm_runtime")
 target_end()
 
 target("_infinilm")
+    if os.getenv("INFINILM_NT_IX_LOAD_ROWS") == "1" then
+        add_defines("INFINILM_NT_IX_LOAD_ROWS")
+    end
     if PYBIND11_INCLUDE then
         add_includedirs(PYBIND11_INCLUDE)
         if PYTHON_INCLUDE_DIR then

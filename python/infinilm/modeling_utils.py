@@ -293,11 +293,31 @@ def load_model_state_dict_by_file(
     tie_word_embeddings = _declares_tied_embeddings(model.hf_config)
     model_keys = model.state_dict_keyname()
     model_key_set = set(model_keys)
-    parameter_dtypes = {
-        name: infinicore.Tensor(parameter).dtype
-        for parameters in model.state_dict()
-        for name, parameter in parameters.items()
-    }
+    type_mode = os.environ.get("IX_SCREEN_LOAD_TYPES")
+    if type_mode:
+        if model_type != "qwen3_next" or type_mode not in ("verify", "compact"):
+            raise ValueError("Unsupported diagnostic checkpoint type mode")
+        started = time.perf_counter()
+        # The original per-tensor wrappers only supply a dtype here. Keep the
+        # complete name map, including optional parameters and FP32 exceptions.
+        parameter_dtypes = {
+            key: infinicore.dtype(dtype_code)
+            for key, dtype_code in model._ix_checkpoint_types().items()
+        }
+        compact_s = time.perf_counter() - started
+        if not parameter_dtypes:
+            raise ValueError("Empty diagnostic checkpoint type table")
+    if not type_mode or type_mode == "verify":
+        original = {
+            name: infinicore.Tensor(parameter).dtype
+            for parameters in model.state_dict()
+            for name, parameter in parameters.items()
+        }
+        if type_mode and parameter_dtypes != original:
+            raise ValueError("Diagnostic checkpoint types differ from the full state dictionary")
+        parameter_dtypes = original
+    if type_mode:
+        print(f"ix_types mode={type_mode} count={len(parameter_dtypes)} elapsed={compact_s:.9f}")
     dist_config = getattr(model, "distributed_config", None)
     is_pipeline_parallel = dist_config is not None and dist_config.pp_size > 1
     scale_emb = _get_scale_emb(model_path)

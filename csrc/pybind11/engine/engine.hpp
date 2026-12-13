@@ -114,6 +114,9 @@ inline void bind_infer_engine(py::module &m) {
              py::arg("params"), py::arg("strict") = true,
              py::call_guard<py::gil_scoped_release>(),
              "Load a batch of parameter tensors into all workers, syncing once per worker")
+#ifdef INFINILM_NT_IX_LOAD_ROWS
+        .def("_ix_checkpoint_types", &InferEngine::ix_checkpoint_types, py::call_guard<py::gil_scoped_release>())
+#endif
         .def("state_dict_keyname", &InferEngine::state_dict_keys)
         .def("state_dict", [](InferEngine &self) {
             const auto tensors = [&self] {
