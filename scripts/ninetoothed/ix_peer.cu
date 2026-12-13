@@ -274,9 +274,72 @@ __global__ void pairs(Mailboxes peers, int rank, const std::uint16_t *src, unsig
     }
 }
 
+#if defined(IX_PEER_ROW_GROUP)
+// Combine consecutive XOR partners of each stripe into one block. The XOR
+// between two ranks is symmetric, so both publishers agree on the block
+// that owns each word. Every thread publishes to every partner in its
+// group before it polls any of them. No dependency on other blocks, and
+// at most as many blocks as the existing one-partner row exchange.
+template<int Stripes, int GroupSize>
+__global__ void publish_row(Mailboxes peers, int rank, const std::uint16_t *src, unsigned int seq) {
+    static_assert(GroupSize >= 1 && GroupSize <= ranks && ranks % GroupSize == 0);
+    constexpr int pitch = 2048 / 2;
+    constexpr int stride = Stripes * lanes;
+    static_assert(pitch % stride == 0);
+    const int start = (static_cast<int>(blockIdx.x) / Stripes) * GroupSize;
+    const int first = (static_cast<int>(blockIdx.x) % Stripes) * lanes + static_cast<int>(threadIdx.x);
+    auto &local = peers.buffer[rank][seq & 1u];
+    // Source rows need only be BF16-aligned. Do not assume 32-bit alignment.
+    for (int i = first; i < pitch; i += stride) {
+        const auto bits = static_cast<unsigned int>(src[i * 2]) |
+                          (static_cast<unsigned int>(src[i * 2 + 1]) << 16);
+#pragma unroll
+        for (int d = 0; d < GroupSize; ++d) {
+            const int other = rank ^ (start + d);
+            if (other != rank) {
+                auto &peer = peers.buffer[other][seq & 1u];
+                pair_bits::put(&peer.words[rank][i], pitch, bits);
+            }
+        }
+        if (!start) {
+            local.data[rank][i * 2] = static_cast<std::uint16_t>(bits);
+            local.data[rank][i * 2 + 1] = static_cast<std::uint16_t>(bits >> 16);
+        }
+    }
+    for (int i = first; i < pitch; i += stride) {
+#pragma unroll
+        for (int d = 0; d < GroupSize; ++d) {
+            const int other = rank ^ (start + d);
+            if (other == rank) continue;
+            const auto bits = pair_bits::get(&local.words[other][i], pitch);
+            local.data[other][i * 2] = static_cast<std::uint16_t>(bits);
+            local.data[other][i * 2 + 1] = static_cast<std::uint16_t>(bits >> 16);
+        }
+    }
+}
+
+template<int Stripes>
+int transfer_row(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint16_t *x,
+                 unsigned int epoch) {
+    constexpr int group = IX_PEER_ROW_GROUP;
+    publish_row<Stripes, group><<<ranks / group * Stripes, lanes, 0, stream>>>(boxes, rank, x, epoch);
+    return static_cast<int>(cudaGetLastError());
+}
+#endif
+
 template<Phase phase>
 int pair_transfer(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint16_t *x,
                   unsigned int epoch, int stripes, std::uint16_t *out) {
+#if defined(IX_PEER_ROW_GROUP)
+    if constexpr (phase == Phase::Full) {
+        switch (stripes) {
+            case 1: return transfer_row<1>(boxes, rank, stream, x, epoch);
+            case 2: return transfer_row<2>(boxes, rank, stream, x, epoch);
+            case 4: return transfer_row<4>(boxes, rank, stream, x, epoch);
+            default: return transfer_row<8>(boxes, rank, stream, x, epoch);
+        }
+    }
+#endif
     switch (stripes) {
         case 1: pairs<1, phase><<<ranks, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;
         case 2: pairs<2, phase><<<ranks * 2, lanes, 0, stream>>>(boxes, rank, x, epoch, out); break;

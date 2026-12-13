@@ -30,6 +30,8 @@ PY
 flags=()
 case "${IX_PEER_TRANSPORT:-volatile}" in
     pair-scatter) flags=(-DIX_PEER_TRAP -DIX_PEER_SCATTER -DIX_PEER_COLUMNS -DIX_PEER_PAIRS -DIX_PEER_PAIR_COLUMNS);;
+    pair-group[1248]) flags=(-DIX_PEER_TRAP -DIX_PEER_SCATTER -DIX_PEER_COLUMNS -DIX_PEER_WARP_RUNS
+                              -DIX_PEER_PAIRS "-DIX_PEER_ROW_GROUP=${IX_PEER_TRANSPORT#pair-group}");;
     pair-warp) flags=(-DIX_PEER_TRAP -DIX_PEER_SCATTER -DIX_PEER_COLUMNS -DIX_PEER_WARP_RUNS -DIX_PEER_PAIRS);;
     volatile) ;;
     volatile-trap) flags=(-DIX_PEER_TRAP);;
