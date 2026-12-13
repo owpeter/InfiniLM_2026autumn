@@ -346,7 +346,8 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
         && hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16
         && mamba_metadata.init_state_indices && mamba_metadata.final_state_indices) {
         using namespace infinilm::runtime;
-        const auto &state = forward_context.conv_state_vec[layer_idx_];
+        // Keep a writable handle to the in-place history, as in CausalConv1d.
+        auto state = forward_context.conv_state_vec[layer_idx_];
         const auto &cu = mamba_metadata.input_offsets.value();
         const auto &first = mamba_metadata.init_state_indices.value();
         const auto &last = mamba_metadata.final_state_indices.value();
