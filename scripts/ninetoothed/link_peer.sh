@@ -39,8 +39,6 @@ nm -D libinfinilm_nt_peer.so > symbols.txt
 for symbol in ix_peer_create ix_peer_sum ix_peer_release; do
     grep -E " T $symbol$" symbols.txt
 done
-test "$(grep -Ec ' T launch_sum8_[0-9]+_[0-9]+ "$here/ix_peer.cu" "$inc/nt_ix_peer.h" libinfinilm_nt_peer.so > built.sha256
-cat built.sha256
- symbols.txt)" = 6
+test "$(grep -Ec ' T launch_sum8_[0-9]+_[0-9]+$' symbols.txt)" = 6
 sha256sum "$aot/manifest.json" "$here/ix_peer.cu" "$inc/nt_ix_peer.h" libinfinilm_nt_peer.so > built.sha256
 cat built.sha256
