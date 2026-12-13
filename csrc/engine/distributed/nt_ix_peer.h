@@ -10,3 +10,5 @@ extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t co
                            const void *src, void *dst, int variant, int stripes);
 extern "C" int ix_peer_vocab(void *group, int rank, void *stream, std::uint64_t rows,
                              const void *src, void *dst, int stripes);
+extern "C" int ix_peer_sum_norm(void *group, int rank, void *stream, void *row, void *residual,
+                                const void *weight, float epsilon, int stripes);

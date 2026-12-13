@@ -471,6 +471,36 @@ extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t co
     return kernels[variant](stream, {base, shape, strides}, {dst, output, flat});
 }
 
+#ifdef IX_PEER_NORM
+// A single 2048-element row already has all eight partials in this bank.
+// Consume them before the next stream operation can reuse the same bank.
+extern "C" int ix_peer_sum_norm(void *group, int rank, void *stream, void *row, void *residual,
+                                const void *weight, float epsilon, int stripes) {
+    if (!group || rank < 0 || rank >= ranks || !row || !residual || !weight ||
+        row == residual || row == weight || residual == weight || !(epsilon > 0.f) ||
+        (stripes != 1 && stripes != 2 && stripes != 4 && stripes != 8)) return -1;
+    auto *g = static_cast<Group *>(group);
+    auto &counter = g->state[rank].sequence;
+    if (counter == ~0u) return -2;
+    const auto epoch = ++counter;
+    auto s = static_cast<cudaStream_t>(stream);
+    const auto *x = static_cast<const std::uint16_t *>(row);
+#ifdef IX_PEER_PAIRS
+    const int rc = pair_transfer<Phase::Full>(g->boxes, rank, s, x, epoch, stripes, nullptr);
+#else
+    const int rc = exchange<Phase::Full>(g->boxes, rank, s, x, 2048, epoch, stripes, nullptr);
+#endif
+    if (rc) return rc;
+    auto *base = &g->boxes.buffer[rank][epoch & 1u].data[0][0];
+    std::uint64_t shape[]{ranks, 2048}, one[]{1};
+    std::int64_t strides[]{capacity, 1};
+    double eps = epsilon;
+    return launch_ix5_peernorm_2048_8(stream, {base, shape, strides}, {residual, shape + 1, strides + 1},
+                                       {const_cast<void *>(weight), shape + 1, strides + 1},
+                                       {&eps, one, strides + 1}, {row, shape + 1, strides + 1});
+}
+#endif
+
 #ifdef IX_PEER_VOCAB
 extern "C" int ix_peer_vocab(void *group, int rank, void *stream, std::uint64_t n,
                              const void *src, void *dst, int stripes) {

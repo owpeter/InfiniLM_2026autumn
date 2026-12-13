@@ -43,6 +43,22 @@ case "${IX_PEER_TRANSPORT:-volatile}" in
     *) echo "Unrecognized CoreX transport" >&2; exit 2 ;;
 esac
 if [[ ${IX_PEER_VOCAB:-0} == 1 ]]; then flags+=(-DIX_PEER_VOCAB); fi
+if [[ -n ${IX_PEER_NORM_DIR:-} ]]; then
+    norm=$(realpath "$IX_PEER_NORM_DIR")
+    name=ix5_peernorm_2048_8
+    python -B - "$norm" "$name" <<'PY'
+import hashlib, json, pathlib, sys
+root, name = pathlib.Path(sys.argv[1]), sys.argv[2]
+manifest = json.loads((root / "manifest.json").read_text())
+if (manifest.get("lower_only") or
+        hashlib.sha256((root / name / "probe.so").read_bytes()).hexdigest() != manifest["binaries"][name]):
+    raise ValueError("invalid peer norm build")
+PY
+    printf '#include "%s/%s/%s.h"\n' "$norm" "$name" "$name" >> peer_tiles.inc
+    flags+=(-DIX_PEER_NORM)
+    find "$norm/$name" -maxdepth 1 -name '*.cpp' ! -name '*.tmp.cpp' -print0 | \
+        xargs -0 -r -P4 -n1 g++ -std=c++17 -O3 -fPIC -I"$sdk/include" -c
+fi
 printf '%s\n' "${IX_PEER_TRANSPORT:-volatile}" > transport.txt
 "$sdk/bin/clang++" "${flags[@]}" -std=c++17 -O3 -fPIC -x ivcore --cuda-gpu-arch=ivcore11 --cuda-path="$sdk" \
     -I"$out" -I"$inc" -I"$sdk/include" \
@@ -59,4 +75,10 @@ done
 if [[ ${IX_PEER_VOCAB:-0} == 1 ]]; then grep -E ' T ix_peer_vocab$' symbols.txt; fi
 test "$(grep -Ec ' T launch_sum8_[0-9]+_[0-9]+$' symbols.txt)" = 6
 sha256sum "$aot/manifest.json" "$here/ix_peer.cu" "$here/ix_pair_bits.h" "$inc/nt_ix_peer.h" transport.txt libinfinilm_nt_peer.so > built.sha256
+if [[ -n ${IX_PEER_NORM_DIR:-} ]]; then
+    grep -E ' T ix_peer_sum_norm
+
+ symbols.txt
+    sha256sum "$norm/manifest.json" >> built.sha256
+fi
 cat built.sha256
