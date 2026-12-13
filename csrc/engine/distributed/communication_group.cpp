@@ -182,6 +182,7 @@ struct PeerState {
     std::array<infinicclComm_t, 8> comm{};
     std::array<int, 8> device{};
     PeerPlan single, batch;
+    std::array<PeerPlan, 16> partial{};
 };
 
 PeerState &peerState() {
@@ -193,7 +194,14 @@ void registerPeers(const std::vector<int> &devices, const std::vector<infinicclC
     if (devices.size() != 8 || comms.size() != 8) return;
     auto single = peerPlan("INFINILM_IX_SUM1");
     auto batch = peerPlan("INFINILM_IX_SUM16");
-    if (single.variant < 0 && batch.variant < 0) return;
+    std::array<PeerPlan, 16> partial{};
+    bool additional = false;
+    for (int rows = 2; rows < 16; ++rows) {
+        const auto key = "INFINILM_IX_SUM" + std::to_string(rows);
+        partial[rows] = peerPlan(key.c_str());
+        additional |= partial[rows].variant >= 0;
+    }
+    if (single.variant < 0 && batch.variant < 0 && !additional) return;
     auto &ctx = peerState();
     std::unique_lock<std::shared_mutex> lock(ctx.mutex);
     if (ctx.context) return;
@@ -205,6 +213,7 @@ void registerPeers(const std::vector<int> &devices, const std::vector<infinicclC
     std::copy(devices.begin(), devices.end(), ctx.device.begin());
     ctx.single = single;
     ctx.batch = batch;
+    ctx.partial = partial;
     std::fprintf(stderr, "[ix-sum8] active %dx%d %dx%d\n",
                  single.variant, single.stripes, batch.variant, batch.stripes);
 }
@@ -293,14 +302,15 @@ bool submitScores(Runtime &runtime, Tensor output, const Tensor &input, infinicc
 
 bool submitPeers(Runtime &runtime, Tensor output, const Tensor &input, infinicclComm_t communicator) {
     const auto count = input->numel();
-    if ((count != 2048 && count != 32768) || input->ndim() < 2
+    if (count < 2048 || count > 32768 || count % 2048 != 0 || input->ndim() < 2
         || input->size(input->ndim() - 1) != 2048 || runtime.isGraphRecording()
         || runtime.graphCaptureState() != infinilm::execution::graph::GraphManager::CaptureState::kInactive)
         return false;
     auto &ctx = peerState();
     std::shared_lock<std::shared_mutex> lock(ctx.mutex);
     if (!ctx.context) return false;
-    auto plan = count == 2048 ? ctx.single : ctx.batch;
+    const auto rows = count / 2048;
+    const auto plan = rows == 1 ? ctx.single : rows == 16 ? ctx.batch : ctx.partial[rows];
     if (plan.variant < 0) return false;
     const auto found = std::find(ctx.comm.begin(), ctx.comm.end(), communicator);
     if (found == ctx.comm.end()) return false;

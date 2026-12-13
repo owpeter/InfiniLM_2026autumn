@@ -522,6 +522,22 @@ extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t co
     auto *x = static_cast<const std::uint16_t *>(src);
     auto *base = &g->boxes.buffer[rank][epoch & 1u].data[0][0];
     std::int64_t strides[]{capacity, 1}, flat[]{1};
+#if defined(IX_PEER_SCATTER)
+    // A short final batch needs exactly rows * 256 values per destination.
+    // Scatter completes all input reads before the output can alias it.
+    // The existing column path for 16 rows and single-row path stay intact.
+    if (count > 2048 && count < capacity && count % 2048 == 0) {
+        const int chunk = static_cast<int>(count / ranks);
+        auto *y = static_cast<std::uint16_t *>(dst);
+        auto *local = y + rank * chunk;
+        int rc = exchange<Phase::Scatter>(g->boxes, rank, s, x, chunk, epoch, stripes, nullptr);
+        if (rc) return rc;
+        std::uint64_t shape[]{ranks, count / ranks}, output[]{count / ranks};
+        rc = kernels[variant](stream, {base, shape, strides}, {local, output, flat});
+        if (rc) return rc;
+        return exchange<Phase::Gather>(g->boxes, rank, s, local, chunk, epoch, stripes, y);
+    }
+#endif
 #if defined(IX_PEER_COLUMNS)
     if (count == capacity) {
 #ifdef IX_PEER_SCATTER
