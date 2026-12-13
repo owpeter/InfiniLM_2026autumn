@@ -160,6 +160,9 @@ target("_infinilm")
             end
             if os.getenv("INFINILM_NT_IX_HEADS") == "1" then
                 add_defines("INFINILM_NT_IX_HEADS")
+                if os.getenv("INFINILM_NT_IX_TAILS") == "1" then
+                    add_defines("INFINILM_NT_IX_TAILS")
+                end
             end
             if os.getenv("INFINILM_NT_IX_PEER") == "1" then
                 add_defines("INFINILM_NT_IX_PEER")

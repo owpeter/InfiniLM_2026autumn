@@ -7,6 +7,9 @@
 #include "nt_biv150.h"
 #ifdef INFINILM_NT_IX_RANK_MAX
 #include "nt_ix_tuned.h"
+#ifdef INFINILM_NT_IX_TAILS
+#include "nt_ix_heads.h"
+#endif
 #include <cstdio>
 #include <mutex>
 #endif
@@ -92,7 +95,8 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
     auto hidden_states = model_->forward(input, forward_context);
     // The sampling path accepts one logits row per request. A rectangular
     // paged prefill needs only its last rows, while verification and MTP
-    // can still request all positions. Keep the full path for ragged input.
+    // can still request all positions. The optional ragged path is restricted
+    // to last-token-only greedy calls with validated device offsets.
     auto &runtime = forward_context.require_runtime();
     if (runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
         && !input.sample_all_positions && input.block_tables && input.input_offsets
@@ -112,6 +116,24 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
                             ->narrow({{1, length - 1, 1}});
             hidden_states = last->contiguous(runtime)->view({1, rows - 1, width});
         }
+#if defined(INFINILM_NT_IX_TAILS) && defined(INFINILM_NT_IX_RANK_MAX)
+        else if (ids && head_comm_ && ix::enabled(ix::LastRows) && rows > 2 && rows <= 17
+                 && tokens > rows - 1 && tokens <= 16384 && length > 1 && width == 2048
+                 && hidden_states->size(0) == 1 && hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16) {
+            const auto &offsets = *input.input_offsets;
+            if (offsets->ndim() == 1 && offsets->is_contiguous() && offsets->device() == runtime.device()
+                && offsets->dtype() == infinilm::runtime::DataType::kInt32) {
+                const auto batch = rows - 1;
+                auto tails = infinilm::runtime::Tensor::empty(runtime, {1, batch, width}, hidden_states->dtype());
+                if (ix_packed_tails(runtime.stream(), tokens, batch, hidden_states->data(),
+                                    offsets->data(), tails->data()))
+                    throw std::runtime_error("NineToothed packed tail selection failed");
+                hidden_states = std::move(tails);
+                static std::once_flag reported;
+                std::call_once(reported, [] { std::fprintf(stderr, "[ix-tails] active packed requests\n"); });
+            }
+        }
+#endif
 #ifdef INFINILM_NT_BIV150
         // Every TP rank owns the complete original head. Read disjoint rows,
         // then regroup every vocabulary score, including tail tokens.

@@ -186,6 +186,16 @@ extern "C" int ix_delta(void *stream, Count n, Count rows,
                      view(beta, n, 4), view(z, n, 512));
 }
 
+#ifdef INFINILM_IX_TAILS_LINKED
+#include "nt_ix_heads.h"
+extern "C" int ix_packed_tails(void *stream, Count tokens, Count requests,
+                               const void *hidden, const void *offsets, void *out) {
+    if (!requests || requests > 16 || requests > tokens || tokens > 16384 ||
+        !hidden || !offsets || !out || hidden == out || offsets == out) return -1;
+    return ix5_tails(stream, view(hidden, tokens, 2048), view(offsets, requests + 1), view(out, requests, 2048));
+}
+#endif
+
 #ifdef INFINILM_IX_HEADS_LINKED
 #include "nt_ix_heads.h"
 #include "infinilm_delta_gated_norm.h"

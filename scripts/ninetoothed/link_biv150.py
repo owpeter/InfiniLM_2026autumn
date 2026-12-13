@@ -86,6 +86,7 @@ def main():
     p.add_argument("--codec", type=Path, help="Verified compression probe or explicit tile schedule")
     p.add_argument("--heads", type=Path, help="Successful measure_heads.py log with selected launches")
     p.add_argument("--small", type=Path, help="Explicitly selected small GEMM winners")
+    p.add_argument("--tails", help="explicitly selected packed final-row gather kernel")
     p.add_argument("--profiles", nargs="*", type=Path,
                    help="Verified split, scan, RMSNorm and wider expert logs. No paths links a fallback table.")
     p.add_argument("--jobs", type=int, default=4)
@@ -165,6 +166,17 @@ def main():
                 print(f'constexpr auto ix5_{kind} = launch_{name};', file=header)
             print("constexpr int ix5_codec_width =", int(codec["diff"].split("_")[2]), ";", file=header)
             print("#define INFINILM_IX_CODEC_LINKED 1", file=header)
+        if args.tails:
+            name = args.tails
+            if not name.startswith("ix5_tails_") or name not in available:
+                raise ValueError("unknown packed-tail kernel")
+            d, sha = available[name]
+            if digest(d / "probe.so") != sha:
+                raise ValueError("changed packed-tail library")
+            sources.extend(sorted(f for f in d.glob("*.cpp") if not f.name.endswith(".tmp.cpp")))
+            print(f'#include "{d / (name + ".h")}"', file=header)
+            print(f"constexpr auto ix5_tails = launch_{name};", file=header)
+            print("#define INFINILM_IX_TAILS_LINKED 1", file=header)
         if heads:
             for kind, name in sorted(heads.items()):
                 d, sha = available[name]
@@ -204,7 +216,7 @@ def main():
                     "-L" + str(sdk / "lib64"), "-l:libcuda.so.1", "-lcudart", "-Wl,-z,defs",
                     "-Wl,-rpath,$ORIGIN", "-Wl,-soname," + lib.name, "-o", str(lib)], check=True)
     manifest = {"tiles": variants, "small": small, "heads": heads, "split": split,
-                "codec": codec, "tuned": tuned, "sources": {s.name: digest(s) for s in sources},
+                "codec": codec, "tails": args.tails, "tuned": tuned, "sources": {s.name: digest(s) for s in sources},
                 "experts": digest(args.base / "libinfinilm_nt_experts.so"), "library": digest(lib)}
     (out / "link.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(lib, digest(lib))
