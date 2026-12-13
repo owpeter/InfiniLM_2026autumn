@@ -3,6 +3,11 @@
 #include "../models_registry.hpp"
 #include "qwen3_next_allocate_kv_cache_tensors.hpp"
 #include "runtime/runtime.hpp"
+#ifdef INFINILM_NT_BIV150
+#include "nt_biv150.h"
+#include "../../engine/distributed/communication_group.hpp"
+#include "../../layers/linear/dense.hpp"
+#endif
 #include <cmath>
 #include <exception>
 #include <limits>
@@ -43,6 +48,15 @@ Qwen3NextForCausalLM::Qwen3NextForCausalLM(
     const size_t hidden_size = model_config->get<size_t>("hidden_size");
     const size_t vocab_size = model_config->get<size_t>("vocab_size");
     const auto dtype = model_config->get_dtype();
+#ifdef INFINILM_NT_BIV150
+    if (tp == 8 && rank_info.comm && ep_config.backend == layers::moe::EPBackend::Disabled
+        && runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
+        && rank_info.tp_rank >= 0 && rank_info.tp_rank < 8 && hidden_size == 2048
+        && vocab_size == 151936 && dtype == infinilm::runtime::DataType::kBFloat16) {
+        head_rank_ = rank_info.tp_rank;
+        head_comm_ = rank_info.comm;
+    }
+#endif
     try {
         model_ = std::make_shared<Qwen3NextModel>(
             runtime, model_config, rank_info, attention_backend, ep_config);
@@ -75,12 +89,42 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward(
         const auto width = hidden_states->size(2);
         const auto rows = input.input_offsets.value()->numel();
         const auto length = forward_context.attn_metadata.max_query_length;
-        if (tokens > 4096 && rows > 1 && length > 1
+        bool last_only = tokens > 4096;
+#ifdef INFINILM_NT_BIV150
+        last_only |= head_comm_ && ix::enabled(ix::LastRows);
+#endif
+        if (last_only && rows > 1 && length > 1
             && tokens % (rows - 1) == 0 && tokens / (rows - 1) == length) {
             auto last = hidden_states->view({rows - 1, length, width})
                             ->narrow({{1, length - 1, 1}});
             hidden_states = last->contiguous(runtime)->view({1, rows - 1, width});
         }
+#ifdef INFINILM_NT_BIV150
+        // Every TP rank owns the complete original head. Read disjoint rows,
+        // then regroup every vocabulary score, including tail tokens.
+        if (head_comm_ && ix::enabled(ix::TpVocab) && width == 2048
+            && hidden_states->size(0) == 1 && hidden_states->size(1) > 0
+            && hidden_states->size(1) <= 16 && hidden_states->size(1) + 1 == rows
+            && hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16
+            && lm_head_->weight() && lm_head_->weight()->is_contiguous()
+            && lm_head_->weight()->shape() == infinilm::runtime::Shape{151936, 2048}
+            && lm_head_->weight()->dtype() == hidden_states->dtype()
+            && lm_head_->output_dtype() == hidden_states->dtype()
+            && lm_head_->get_quantization()->get_quant_scheme() == quantization::QuantScheme::NONE
+            && !lm_head_->has_bias() && lm_head_->alpha() == 1.0f) {
+            using namespace infinilm::runtime;
+            const auto n = hidden_states->size(1);
+            auto w = lm_head_->weight()->narrow({{0, head_rank_ * 18992, 18992}});
+            auto part = layers::linear::dense_projection(runtime, hidden_states, w, std::nullopt);
+            auto gathered = Tensor::empty(runtime, {1, n, 151936}, hidden_states->dtype());
+            engine::distributed::allgather_(runtime, gathered, part, head_comm_);
+            if (n == 1) return {gathered};
+            auto result = Tensor::empty(runtime, gathered->shape(), gathered->dtype());
+            if (ix_vocab(runtime.stream(), n, gathered->data(), result->data()))
+                throw std::runtime_error("NineToothed TP8 vocabulary merge failed");
+            return {result};
+        }
+#endif
     }
     auto logits = lm_head_->forward(*forward_context.runtime, hidden_states);
     return {logits};

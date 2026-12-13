@@ -23,6 +23,11 @@ public:
                      backends::AttentionBackend attention_backend,
                      const engine::distributed::RankInfo &rank_info) override;
 
+#ifdef INFINILM_NT_BIV150
+private:
+    infinicclComm_t head_comm_ = nullptr;
+    size_t head_rank_ = 0;
+#endif
 protected:
     std::shared_ptr<Qwen3NextModel> model_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> lm_head_;
