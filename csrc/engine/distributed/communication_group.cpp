@@ -453,13 +453,14 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
         auto metadata = rows >= 4096 && useCompressed(communicator)
                             ? Tensor::empty(runtime, {count / 512}, infinilm::runtime::DataType::kInt32)
                             : Tensor{};
+        auto *flags = metadata ? metadata->data() : nullptr;
 #endif
         submitNow(runtime, output, input, [=](const void *src, void *dst, void *stream) {
 #ifdef INFINILM_NT_IX_CODEC
-            if (metadata) {
+            if (flags) {
                 SumContext ctx{communicator, stream};
                 std::uint64_t sent = 0;
-                int status = ix_compressed_sum(stream, count, src, dst, tmp, metadata->data(),
+                int status = ix_compressed_sum(stream, count, src, dst, tmp, flags,
                                                reducePayload, &ctx, &sent);
                 if (status < 0) std::_Exit(86);
                 static std::once_flag reported_codec;
