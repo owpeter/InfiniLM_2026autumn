@@ -1,3 +1,4 @@
+#include "nt_ix_phase.hpp"
 #include "nt_ix_final_norm.hpp"
 #ifdef INFINILM_NT_IX_TUNED
 #include "nt_ix_tuned.h"
@@ -384,6 +385,7 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             && valid(first, DataType::kInt32, requests) && valid(last, DataType::kInt32, requests)
             && valid(a_log, DataType::kBFloat16, 4) && valid(bias, DataType::kBFloat16, 4)) {
             auto packed = layers::linear::dense_projection(runtime, hidden_states, packed_decode_weight_, std::nullopt);
+            IX_PHASE_MARK("delta_projection");
             conv_qkv = Tensor::empty(runtime, {1, seq_len, 1024}, DataType::kBFloat16);
             z = Tensor::empty(runtime, {1, seq_len, 512}, DataType::kBFloat16);
 #ifdef INFINILM_NT_IX_PROMPT_DELTA
@@ -399,6 +401,7 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
                     std::fprintf(stderr, "[ix-projection] active %zu rows, %zu tokens\n", size_t(requests), seq_len);
                 });
                 INFINILM_TRACE_OP(NineToothedPackedPromptGate, conv_qkv);
+                IX_PHASE_MARK("convolution");
             } else
 #endif
             {
@@ -409,6 +412,7 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
                     conv_qkv->data(), packed_g->data(), packed_beta->data(), z->data());
                 if (rc) throw std::runtime_error("TP8 DeltaNet convolution and gating: " + std::to_string(rc));
                 INFINILM_TRACE_OP(NineToothedPackedDeltaGate, conv_qkv);
+                IX_PHASE_MARK("convolution");
             }
         }
     }
@@ -525,6 +529,7 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
                                  static_cast<unsigned long long>(seq_len), ix_step_mode(seq_len));
                 });
                 INFINILM_TRACE_OP(NineToothedDeltaStep, gated);
+                IX_PHASE_MARK("recurrence");
 #ifdef INFINILM_NT_IX_PEER_NORM
                 if (adjacent) return adjacent->project(runtime, *out_proj_, gated);
 #endif
@@ -721,6 +726,7 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
         if (rc != 0) throw std::runtime_error("NineToothed gated normalization launch failed: " + std::to_string(rc));
         INFINILM_TRACE_OP(NineToothedDeltaGatedNorm, gated);
 #ifdef INFINILM_NT_IX_PEER_NORM
+        IX_PHASE_MARK("recurrence");
         if (adjacent) return adjacent->project(runtime, *out_proj_, gated);
 #endif
         return out_proj_->forward(runtime, gated);

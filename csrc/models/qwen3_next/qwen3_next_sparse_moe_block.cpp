@@ -1,3 +1,4 @@
+#include "nt_ix_phase.hpp"
 #include "nt_ix_final_norm.hpp"
 #include "qwen3_next_sparse_moe_block.hpp"
 #include "../../layers/mlp/fused_activation.hpp"
@@ -207,6 +208,7 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
             };
             auto projection = layers::linear::dense_projection(
                 runtime, hidden_states_reshaped, packed_router_weight_, std::nullopt);
+            IX_PHASE_MARK("router_projection");
             auto ids = alloc(10, DataType::kInt32);
             auto scores = alloc(10, DataType::kFloat32);
             auto act = alloc(64);
@@ -217,6 +219,7 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
             const int routing = ix_route(stream, count, projection->data(), ids->data(),
                                          act->data(), logit->data(), scores->data(), mode);
             if (routing) throw std::runtime_error("TP8 fused router: " + std::to_string(routing));
+            IX_PHASE_MARK("topk");
             if (direct) {
                 auto scratch = alloc(10 * ix::scratch_width);
                 const bool grouped = count == 16 && ix::enabled(ix::MatchExperts);
@@ -251,6 +254,7 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
             }
 #endif
             INFINILM_TRACE_OP(NineToothedLocalExperts, mixed);
+            IX_PHASE_MARK("expert");
 #ifdef INFINILM_NT_IX_PEER_NORM
             if (adjacent && adjacent->comm == local_comm_) {
                 auto result = mixed->view(shape);

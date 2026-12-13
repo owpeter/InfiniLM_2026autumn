@@ -1,3 +1,4 @@
+#include "nt_ix_phase.hpp"
 #include "qwen3_next_decoderLayer.hpp"
 #include "nt_ix_final_norm.hpp"
 #include "../../layers/moe/ep/ep_config.hpp"
@@ -77,15 +78,20 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Qwen3NextDecode
         || post_attention_layernorm_->weight()->device() != runtime.device()) {
         throw std::invalid_argument("Qwen3NextDecoderLayer: forward Runtime/input/norm device mismatch");
     }
+    IX_PHASE_LAYER();
     input_layernorm_->forward_inplace(runtime, hidden_states, residual);
+    IX_PHASE_MARK("norm");
     if ("linear_attention" == layer_type_) {
         hidden_states = linear_attn_->forward(hidden_states, forward_context);
     } else if ("full_attention" == layer_type_) {
         hidden_states = self_attn_->forward(positions, hidden_states, forward_context);
     }
 
+    IX_PHASE_MARK("attention");
     post_attention_layernorm_->forward_inplace(runtime, hidden_states, residual);
+    IX_PHASE_MARK("post_norm");
     hidden_states = mlp_->forward(runtime, hidden_states);
+    IX_PHASE_MARK("block");
     return std::make_tuple(hidden_states, residual);
 }
 
@@ -117,6 +123,7 @@ bool Qwen3NextDecoderLayer::forward_single_tp8(
     infinilm::runtime::Tensor residual;
     stack.front()->input_layernorm_->forward_inplace(runtime, hidden, residual);
     for (size_t i = 0; i < stack.size(); ++i) {
+        IX_PHASE_LAYER();
         const auto &layer = *stack[i];
         IxFinalNorm post{*layer.post_attention_layernorm_, residual, layer.single_comm_};
         if (layer.linear_attn_) {
@@ -125,11 +132,13 @@ bool Qwen3NextDecoderLayer::forward_single_tp8(
             hidden = layer.self_attn_->forward(positions, hidden, context, &post);
         }
         post.finish(runtime, hidden);
+        IX_PHASE_MARK("attention");
 
         const auto &following = i + 1 == stack.size() ? last : *stack[i + 1]->input_layernorm_;
         IxFinalNorm next{following, residual, layer.single_comm_};
         hidden = layer.mlp_->forward(runtime, hidden, &next);
         next.finish(runtime, hidden);
+        IX_PHASE_MARK("block");
     }
     return true;
 }

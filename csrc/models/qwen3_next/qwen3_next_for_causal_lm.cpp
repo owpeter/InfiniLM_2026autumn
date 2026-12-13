@@ -1,3 +1,4 @@
+#include "nt_ix_phase.hpp"
 #include "qwen3_next_for_causal_lm.hpp"
 #include "../../global_state/forward_context.hpp"
 #include "../models_registry.hpp"
@@ -101,7 +102,16 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
                                   : 0;
     engine::distributed::PromptCodecScope codec_scope(offset_count ? offset_count - 1 : 0);
 #endif
+#ifdef INFINILM_NT_IX_PHASE_CLOCK
+    auto &clock_runtime = forward_context.require_runtime();
+    auto offsets = input.input_offsets && *input.input_offsets ? (*input.input_offsets)->numel() : 0;
+    infinilm::ix_clock::Forward timer(clock_runtime.stream(), clock_runtime.device().index(),
+        offsets ? offsets - 1 : 0, forward_context.attn_metadata.max_query_length);
+#endif
     auto hidden_states = model_->forward(input, forward_context);
+#ifdef INFINILM_NT_IX_PHASE_CLOCK
+    infinilm::ix_clock::head(hidden_states->numel() / 2048);
+#endif
     // The sampling path accepts one logits row per request. A rectangular
     // paged prefill needs only its last rows, while verification and MTP
     // can still request all positions. The optional ragged path is restricted
@@ -160,6 +170,7 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
             const auto n = hidden_states->size(1);
             auto w = lm_head_->weight()->narrow({{0, head_rank_ * 18992, 18992}});
             auto part = layers::linear::dense_projection(runtime, hidden_states, w, std::nullopt);
+            IX_PHASE_MARK("head_projection");
 #ifdef INFINILM_NT_IX_RANK_MAX
             static const bool use_max = [] {
                 const char *s = std::getenv("INFINILM_IX_RANK_MAX");
@@ -173,7 +184,9 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
                     auto joined = Tensor::empty(runtime, {8, n, words}, DataType::kFloat32);
                     if (ix_shard_max(runtime.stream(), n, part->data(), local->data()))
                         throw std::runtime_error("NineToothed rank-local argmax failed");
+                    IX_PHASE_MARK("local_max");
                     engine::distributed::allgather_(runtime, joined, local, head_comm_);
+                    IX_PHASE_MARK("gather_ids");
                     if (head_rank_ == 0) {
                         *ids = Tensor::empty(runtime, {n}, DataType::kInt64);
                         if (ix_rank_resolve(runtime.stream(), n, joined->data(), (*ids)->data()))

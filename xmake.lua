@@ -151,6 +151,13 @@ target("_infinilm")
             add_links("infinilm_nt_biv150")
             if os.getenv("INFINILM_NT_IX_SMALL") == "1" then
                 add_defines("INFINILM_NT_IX_SMALL")
+                if os.getenv("INFINILM_NT_IX_PHASE_CLOCK") == "1" then
+                    local sdk = os.getenv("COREX_HOME") or "/usr/local/corex"
+                    add_defines("INFINILM_NT_IX_PHASE_CLOCK")
+                    add_includedirs(sdk .. "/include")
+                    add_linkdirs(sdk .. "/lib64")
+                    add_links("cudart")
+                end
                 if os.getenv("INFINILM_NT_IX_TUNED") == "1" then
                     add_defines("INFINILM_NT_IX_TUNED")
                     if os.getenv("INFINILM_NT_IX_BLOCK") == "1" then

@@ -1,3 +1,4 @@
+#include "nt_ix_phase.hpp"
 #include "nt_ix_final_norm.hpp"
 #ifdef INFINILM_NT_IX_HEADS
 #include "nt_ix_heads.h"
@@ -99,6 +100,7 @@ infinilm::runtime::Tensor Qwen3NextAttention::forward_static_(const infinilm::ru
     size_t seq_len = shape[1];
 
     auto [q_proj_out, k, v] = qkv_proj_->forward_split(runtime, hidden_states_mutable);
+    IX_PHASE_MARK("qkv");
     auto q_proj_heads = q_proj_out->as_strided(
         {batch_size * seq_len, num_attention_heads_, head_dim_ * 2},
         {q_proj_out->stride(1), static_cast<infinilm::runtime::Stride>(head_dim_ * 2), 1});
@@ -164,6 +166,7 @@ infinilm::runtime::Tensor Qwen3NextAttention::forward_paged_(const infinilm::run
     ASSERT_EQ(batch_size, 1);
 
     auto [q_proj_out, k, v] = qkv_proj_->forward_split(runtime, hidden_states_mutable);
+    IX_PHASE_MARK("qkv");
 #ifdef INFINILM_NT_IX_HEADS
     using namespace infinilm::runtime;
     // forward_split returns three views of the same packed projection. Prove
@@ -202,15 +205,18 @@ infinilm::runtime::Tensor Qwen3NextAttention::forward_paged_(const infinilm::run
                       position_ids->data(), table->data(), qk->data()))
                 throw std::runtime_error("NineToothed rotary QK launch failed");
             INFINILM_TRACE_OP(NineToothedQKNormRope, qk);
+            IX_PHASE_MARK("rope");
             auto queries = qk->narrow({{0, 0, 2 * seq_len}})->view({seq_len, 2, 256});
             auto keys = qk->narrow({{0, 2 * seq_len, seq_len}})->view({seq_len, 1, 256});
             auto values = v->as_strided({seq_len, 1, 256}, {1536, 256, 1});
             auto a = attn_->forward(queries, keys, values, forward_context);
+            IX_PHASE_MARK("paged");
             if (bf(a) && a->numel() == seq_len * 512 && a->is_contiguous()) {
                 auto gated = Tensor::empty(runtime, a->shape(), DataType::kBFloat16);
                 if (ix_attngate(runtime.stream(), seq_len, q_proj_out->data(), a->data(), gated->data()))
                     throw std::runtime_error("NineToothed attention gate launch failed");
                 INFINILM_TRACE_OP(NineToothedAttentionGate, gated);
+                IX_PHASE_MARK("attn_gate");
 #ifdef INFINILM_NT_IX_PEER_NORM
                 if (adjacent) return adjacent->project(runtime, *o_proj_, gated);
 #endif

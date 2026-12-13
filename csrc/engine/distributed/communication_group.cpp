@@ -1,3 +1,4 @@
+#include "models/qwen3_next/nt_ix_phase.hpp"
 #include "communication_group.hpp"
 #ifdef INFINILM_NT_IX_SMALL
 #include "models/qwen3_next/nt_ix_small.h"
@@ -515,6 +516,7 @@ bool try_sum_norm_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tenso
         throw std::logic_error("BI-V150 sum-norm communicator/device mismatch");
     auto *skip = residual->data();
     auto *scale = weight->data();
+    IX_PHASE_MARK("sum");
     submitNow(runtime, row, row,
               [=, context = ctx.context, stripes = ctx.single.stripes](const void *, void *dst, void *stream) {
                   if (ix_peer_sum_norm(context, rank, stream, dst, skip, scale, epsilon, stripes))
@@ -530,6 +532,7 @@ bool try_sum_norm_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tenso
 void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor output,
                 const infinilm::runtime::Tensor &input, infinicclRedOp_t op,
                 infinicclComm_t communicator) {
+    IX_PHASE_MARK("sum");
     validatePair(runtime, output, input, "AllReduce");
     if (output->numel() != input->numel()) {
         throw std::invalid_argument("AllReduce tensor element counts differ");
