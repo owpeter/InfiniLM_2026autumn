@@ -7,6 +7,7 @@ import unittest
 
 import build_aot
 import metrics
+import record
 import run_pair
 import screen
 
@@ -16,6 +17,7 @@ class TestBIProfile(unittest.TestCase):
         kernels, targets, core, prompt = build_aot.schedule(False)
         self.assertEqual((len(kernels), len(core), len(prompt)), (95, 66, 20))
         self.assertEqual(set(kernels), set(targets))
+        self.assertTrue(record.verify_table()["packed32"])
         self.assertEqual({name for name in targets if targets[name] == "extras"}, set(build_aot.EXTRAS))
         extended, _, _, _ = build_aot.schedule(True)
         self.assertEqual(len(extended), 101)

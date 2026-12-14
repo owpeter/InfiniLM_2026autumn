@@ -1,0 +1,190 @@
+{
+  "tiles": {
+    "schedule": "0_1",
+    "gate": "32_2",
+    "activate": "0_2",
+    "down": "128_2",
+    "mix": "256_1",
+    "router": "0_1",
+    "vector": "0_1",
+    "delta": "128_1",
+    "merge": "256_1",
+    "vocab": "0_2"
+  },
+  "small": {
+    "dense_16_2048_64": "ix5_mm64_160032_1",
+    "dense_1_1536_2048": "ix5_row1536_12048_1",
+    "dense_1_1544_2048": "ix5_row1544_11024_1",
+    "dense_1_2048_512": "ix5_row2048_10512_1",
+    "dense_1_2048_64": "ix5_mv64_80064_1",
+    "dense_1_672_2048": "ix5_row672_11024_1",
+    "shared_1": "ix5_sharedv_32_2",
+    "shared_16": "ix5_sharedm_16_1"
+  },
+  "heads": {
+    "qk": "ix5_qk_0_1",
+    "attngate": "ix5_attngate_512_2",
+    "select": "ix5_select_1024_1",
+    "finish": "ix5_finish_1024_1"
+  },
+  "split": {
+    "sgate": "ix5_sgate_86432_2",
+    "sact": "ix5_sact_80000_1"
+  },
+  "codec": {
+    "diff": "ix5_diff_128_1",
+    "encode": "ix5_encode_128_4",
+    "decode": "ix5_decode_128_2"
+  },
+  "tails": "ix5_tails_2048_4",
+  "tuned": {
+    "vocab": {
+      "1": [
+        "ix5_shard_4096_4",
+        "ix5_resolve_4096_2"
+      ],
+      "3": [
+        "ix5_shard_1024_1",
+        "ix5_resolve_1024_1"
+      ],
+      "16": [
+        "ix5_shard_2048_1",
+        "ix5_resolve_2048_1"
+      ]
+    },
+    "sliced": {},
+    "staged": {
+      "1_32": [
+        "ix5_dprep_1_1",
+        "ix5_dscan_1_1"
+      ],
+      "1_1024": [
+        "ix5_dprep_2_1",
+        "ix5_dscan_1_1"
+      ]
+    },
+    "wide": {
+      "gate": "ix5_widegate_64_4",
+      "down": "ix5_widedown_12816_4"
+    },
+    "addnorm": {
+      "1": "ix5_addnorm_1_8",
+      "16": "ix5_addnorm_2_8",
+      "31": "ix5_addnorm_1_8",
+      "32": "ix5_addnorm_1_8",
+      "128": "ix5_addnorm_1_4",
+      "512": "ix5_addnorm_1_4",
+      "1024": "ix5_addnorm_2_4",
+      "4096": "ix5_addnorm_1_8",
+      "16384": "ix5_addnorm_1_8"
+    },
+    "stage_range": {
+      "32_127": [
+        "ix5_dprep_1_1",
+        "ix5_dscan_1_1"
+      ],
+      "128_511": [
+        "ix5_dprep_1_1",
+        "ix5_dscan_1_1"
+      ],
+      "512_2048": [
+        "ix5_dprep_1_1",
+        "ix5_dscan_1_1"
+      ]
+    },
+    "norm_range": {
+      "32_127": "ix5_addnorm_1_8",
+      "128_511": "ix5_addnorm_1_4",
+      "512_2048": "ix5_addnorm_2_4"
+    },
+    "gemv": {
+      "direct": "ix5_singlegate_10256_1",
+      "suffix": "ix5_singlemix_4_1"
+    },
+    "blocks": {
+      "1_32": [
+        "ix5_dfactor_16_4",
+        "ix5_dsplit_32_4"
+      ],
+      "16_512": [
+        "ix5_dfactor_16_2",
+        "ix5_dsplit_64_2"
+      ],
+      "1_1024": [
+        "ix5_dfactor_16_2",
+        "ix5_dsplit_32_4"
+      ],
+      "16_16384": [
+        "ix5_dfactor_16_2",
+        "ix5_dsplit_64_2"
+      ]
+    },
+    "step": {
+      "1": "ix5_rstep_1_1",
+      "16": "ix5_rstep_4_1"
+    },
+    "prompt_delta": {
+      "short": [
+        "ix5_pconv_4064_2",
+        "ix5_pfinish_128_1"
+      ],
+      "mid": [
+        "ix5_pconv_2128_1",
+        "ix5_pfinish_128_1"
+      ],
+      "long": [
+        "ix5_pconv_2128_1",
+        "ix5_pfinish_512_2"
+      ],
+      "packed": [
+        "ix5_pconv_2128_1",
+        "ix5_pfinish_128_1"
+      ],
+      "wide": [
+        "ix5_pconv_2128_1",
+        "ix5_pfinish_512_2"
+      ]
+    },
+    "ragged": {
+      "one_33_63": [
+        "ix5_drange_16_4",
+        "ix5_drun_32_4"
+      ],
+      "one_64_127": [
+        "ix5_drange_16_4",
+        "ix5_drun_32_4"
+      ],
+      "one_128_255": [
+        "ix5_drange_16_4",
+        "ix5_drun_32_4"
+      ],
+      "one_256_511": [
+        "ix5_drange_16_4",
+        "ix5_drun_32_4"
+      ],
+      "one_512_1040": [
+        "ix5_drange_16_2",
+        "ix5_drun_32_4"
+      ],
+      "many_2_4": [
+        "ix5_drange_16_4",
+        "ix5_drun_32_4"
+      ],
+      "many_5_8": [
+        "ix5_drange_16_2",
+        "ix5_drun_64_4"
+      ],
+      "many_9_16": [
+        "ix5_drange_16_2",
+        "ix5_drun_64_4"
+      ]
+    },
+    "panel": {
+      "partial": "ix5_panelgate_10512_1",
+      "short": "ix5_panelgate_10512_1"
+    }
+  },
+  "stream": "ix5_statev_11024_1",
+  "input_packet": "ix5_expandids_256_1",
+  "packed32": true
+}

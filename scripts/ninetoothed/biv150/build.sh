@@ -61,6 +61,7 @@ policy = read_table(os.environ["INFINI_OPS_IX_DUAL_PROFILE"])
 if len(policy) != 16 or policy != json.loads((Path(sys.argv[2]) / "ix_paged_policy.json").read_text()):
     raise ValueError("missing measured paged attention table")
 PY
+    cp "$out/ops/src/ninetoothed/iluvatar_paged/ix_paged_policy.json" "$out/ops/src/"
 fi
 
 if [[ $phase == experts || $phase == all ]]; then
@@ -69,6 +70,7 @@ if [[ $phase == experts || $phase == all ]]; then
 fi
 if [[ $phase == aot || $phase == all ]]; then
     python -Bu "$here/build_aot.py" "$ops" "$out" --jobs "$JOBS" "${bulk[@]}"
+    python -B "$here/record.py" "$out"
 fi
 if [[ $phase == prompt || $phase == all ]]; then
     bash "$scripts/link_ranges.sh" "$model" "$out/aot" "$out/experts" "$out/prompt" \

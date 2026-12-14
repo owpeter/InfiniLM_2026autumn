@@ -113,8 +113,8 @@ def tables(pair):
     before, after = (points(pair[k]) for k in ("reference", "candidate"))
     latency = ["| B | I | O | 对照 ms | 优化 ms | 倍数 | TTFT ms 对照 → 优化 | ITL ms 对照 → 优化 |",
                "|---:|---:|---:|---:|---:|---:|---:|---:|"]
-    rates = ["| B | I | O | Prefill 对照 → 优化 | 变化 | 分 | Decode 对照 → 优化 | 变化 | 分 |",
-             "|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    rates = ["| B | I | O | Prefill 对照 → 优化 | 变化 | 分 | Decode 对照 → 优化 | 变化 | 分 | 测试点得分 |",
+             "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for shape in sorted(EXPECTED):
         a, b = before[shape], after[shape]
         ratio = a["total_ms"] / b["total_ms"]
@@ -122,10 +122,14 @@ def tables(pair):
         latency.append(head + f" {a['total_ms']:.2f} | {b['total_ms']:.2f} | {ratio:.4f}× |"
                        + f" {a['ttft_ms']:.2f} → {b['ttft_ms']:.2f} | {a['itl_ms']:.2f} → {b['itl_ms']:.2f} |")
         row = head
+        score = Decimal(0)
         for field in ("prefill_tps", "decode_tps"):
             r = b[field] / a[field]
-            row += f" {a[field]:.2f} → {b[field]:.2f} | {(r - 1) * 100:+.2f}% | {stage_score(r):.2f} |"
-        rates.append(row)
+            value = stage_score(r)
+            score += value
+            displayed = value.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+            row += f" {a[field]:.2f} → {b[field]:.2f} | {(r - 1) * 100:+.2f}% | {displayed} |"
+        rates.append(row + f" {score.quantize(Decimal('0.1'), rounding=ROUND_HALF_UP)} |")
     return "\n".join(latency) + "\n\n" + "\n".join(rates) + "\n\n" + (
         f"按天数兼容对照折算 {result['compatibility_score']} / 160，"
         f"16 个阶段中有 {result['phase_regressions']} 个低于对照。")
