@@ -1,0 +1,139 @@
+{
+  "label": "v202gate",
+  "diagnostic_only": true,
+  "revisions": {
+    "InfiniLM": "70d42f7466b2418aa16e0ef03d82aaa0f70fe516",
+    "InfiniOps": "c6d687663eacc7ffeda59c0a4027fb223ecab276",
+    "NineToothed": "98d0e9ddef0168613e9ddd2d0abedb3405a38910"
+  },
+  "operator_checks": [
+    "attention",
+    "bridge",
+    "conv",
+    "delta",
+    "experts",
+    "grouped",
+    "paged",
+    "small",
+    "v4"
+  ],
+  "grouped": {
+    "measurements": 39,
+    "entry_checks": 26,
+    "schedule": {
+      "V4": "m64ki5a256",
+      "SHORT": "m16ki1a128",
+      "MEDIUM": "m16ki1a128",
+      "LARGE": "m64ki5a256"
+    },
+    "uniform_16384_median_us": {
+      "v3": 27867.80039469401,
+      "m64k32n128s512": 9733.23122660319,
+      "m64ki4a0": 9515.724182128906,
+      "m64ki5a256": 9436.089833577475
+    },
+    "before_pinning_us": 18484.62168375651
+  },
+  "identical_rows": {
+    "bitwise_exact": 96,
+    "checked": 96
+  },
+  "fold": {
+    "guarded": 56,
+    "checked": 56,
+    "matched_bf16": 474513408
+  },
+  "aot": {
+    "matching_grouped_cpp": 30,
+    "library_matches": {
+      "libinfinilm_nt_biv150.so": false,
+      "libinfinilm_nt_prompt.so": false,
+      "libinfinilm_nt_peer.so": false
+    },
+    "artifacts": {
+      ".asm": {
+        "identical": 168,
+        "total": 190
+      },
+      ".cpp": {
+        "identical": 467,
+        "total": 475
+      },
+      ".cubin": {
+        "identical": 182,
+        "total": 190
+      },
+      ".h": {
+        "identical": 190,
+        "total": 190
+      },
+      ".llir": {
+        "identical": 190,
+        "total": 190
+      },
+      ".py": {
+        "identical": 95,
+        "total": 95
+      },
+      ".ttgir": {
+        "identical": 0,
+        "identical_without_cache_root": 190,
+        "total": 190
+      },
+      ".ttir": {
+        "identical": 0,
+        "identical_without_cache_root": 190,
+        "total": 190
+      }
+    },
+    "artifact_hashes_sha256": "0298bbc837a0117ff779502607ffa9b16532d3f208773f54af2777096d392180"
+  },
+  "dispatch_entries": 129,
+  "total_workspace_reuses_b1": 3744,
+  "screen_pair": {
+    "sha256": "678b72e52465c73f4a6c70f37b7d4ee951d3b377e2236e27e19d136840e43510",
+    "modes": {
+      "1-full": {
+        "seconds": 16.51200271002017,
+        "generated": 1804,
+        "stopped": 0,
+        "correct": 49,
+        "unparsed": 2
+      },
+      "1-early": {
+        "seconds": 4.945670476881787,
+        "generated": 263,
+        "stopped": 54,
+        "correct": 49,
+        "unparsed": 2
+      }
+    },
+    "questions": 57,
+    "changed_predictions": 0,
+    "nonprefix": 0
+  },
+  "screen_full": {
+    "sha256": "a89e66fd15a16882f4037dce31f9ad1511cddd2a6e5c5016869db97495ebee75",
+    "questions": 572,
+    "generated": 18161,
+    "correct": 448,
+    "unparsed": 15,
+    "generation_s": 172.75205083400942,
+    "early": 0,
+    "anchor": "v160gate",
+    "paired_anchor_s": 174.8271,
+    "vs_anchor": {
+      "changed": 9,
+      "gained": 3,
+      "lost": 6,
+      "nonprefix": 103
+    },
+    "vs_compatibility": {
+      "changed": 6,
+      "nonprefix": 95,
+      "gained": 2,
+      "lost": 4
+    }
+  },
+  "diagnostic_archive_sha256": "d1c48dbb7092df67e587e8b2542a957ccac3fd40d47fb57b2436ac5af90525e8"
+}

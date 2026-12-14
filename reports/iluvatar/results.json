@@ -1,0 +1,429 @@
+{
+  "kind": "BI-V150 compatibility comparison",
+  "label": "v202gate",
+  "evidence_sha256": "b96d34768a24ce09e2e80f787721ae690cf479ef5b4e500aba589a8c6c97fa11",
+  "model_config_sha256": "2d483c7cabad7c8704478ed4038fa7e7b2eff840bc00a118eccbe38e2b488303",
+  "test_split_sha256": "74a41822ce7d3def56e1682f958469c04642a5336a5ce912fa375fdb90fb25d7",
+  "effective_mmlu": {
+    "tensor_parallel_size": 8,
+    "pipeline_parallel_size": 1,
+    "moe_ep_size": 1,
+    "moe_ep_backend": "disabled",
+    "cache_type": "paged",
+    "block_size": 256,
+    "enable_graph": false,
+    "enable_prefix_caching": false,
+    "attn_backend": "flash-attn"
+  },
+  "flags": [
+    "--device",
+    "iluvatar",
+    "--tp",
+    "8",
+    "--pp",
+    "1",
+    "--ep",
+    "1",
+    "--moe-ep-backend",
+    "disabled",
+    "--enable-paged-attn",
+    "--attn",
+    "flash-attn",
+    "--block-size",
+    "256",
+    "--disable-prefix-caching",
+    "--top-k",
+    "1",
+    "--top-p",
+    "1.0",
+    "--temperature",
+    "1.0",
+    "--warmup"
+  ],
+  "dispatch": {
+    "INFINILM_IX_CODEC": "1",
+    "INFINILM_IX_DECODE_STORAGE": "out-single",
+    "INFINILM_IX_EQUAL_ROWS": "1",
+    "INFINILM_IX_FUSED_GEMV": "1",
+    "INFINILM_IX_GROUPED_LARGE": "m64ki5a256",
+    "INFINILM_IX_GROUPED_MEDIUM": "m16ki1a128",
+    "INFINILM_IX_GROUPED_SHORT": "m16ki1a128",
+    "INFINILM_IX_GROUPED_V4": "m64ki5a256",
+    "INFINILM_IX_INPUT_PACKET": "1",
+    "INFINILM_IX_KERNELS": "223",
+    "INFINILM_IX_NT_PROMPT": "both",
+    "INFINILM_IX_ORDERED": "1",
+    "INFINILM_IX_PMIX": "1",
+    "INFINILM_IX_RANK_MAX": "1",
+    "INFINILM_IX_SUM1": "4x8",
+    "INFINILM_IX_SUM100": "0x8",
+    "INFINILM_IX_SUM101": "0x8",
+    "INFINILM_IX_SUM102": "1x8",
+    "INFINILM_IX_SUM103": "0x8",
+    "INFINILM_IX_SUM104": "0x8",
+    "INFINILM_IX_SUM105": "2x8",
+    "INFINILM_IX_SUM106": "1x8",
+    "INFINILM_IX_SUM107": "1x8",
+    "INFINILM_IX_SUM108": "0x8",
+    "INFINILM_IX_SUM109": "0x8",
+    "INFINILM_IX_SUM110": "1x8",
+    "INFINILM_IX_SUM111": "1x8",
+    "INFINILM_IX_SUM112": "0x8",
+    "INFINILM_IX_SUM113": "1x8",
+    "INFINILM_IX_SUM114": "2x8",
+    "INFINILM_IX_SUM115": "1x8",
+    "INFINILM_IX_SUM116": "4x8",
+    "INFINILM_IX_SUM117": "1x8",
+    "INFINILM_IX_SUM118": "0x8",
+    "INFINILM_IX_SUM119": "0x8",
+    "INFINILM_IX_SUM120": "1x8",
+    "INFINILM_IX_SUM121": "1x8",
+    "INFINILM_IX_SUM122": "4x8",
+    "INFINILM_IX_SUM123": "4x8",
+    "INFINILM_IX_SUM124": "0x8",
+    "INFINILM_IX_SUM125": "0x8",
+    "INFINILM_IX_SUM126": "2x8",
+    "INFINILM_IX_SUM127": "0x8",
+    "INFINILM_IX_SUM128": "0x8",
+    "INFINILM_IX_SUM16": "4x8",
+    "INFINILM_IX_SUM17": "0x8",
+    "INFINILM_IX_SUM18": "4x8",
+    "INFINILM_IX_SUM19": "0x8",
+    "INFINILM_IX_SUM20": "4x8",
+    "INFINILM_IX_SUM21": "0x8",
+    "INFINILM_IX_SUM22": "1x8",
+    "INFINILM_IX_SUM23": "0x8",
+    "INFINILM_IX_SUM24": "0x8",
+    "INFINILM_IX_SUM25": "4x8",
+    "INFINILM_IX_SUM26": "4x8",
+    "INFINILM_IX_SUM27": "0x8",
+    "INFINILM_IX_SUM28": "1x8",
+    "INFINILM_IX_SUM29": "0x8",
+    "INFINILM_IX_SUM30": "1x8",
+    "INFINILM_IX_SUM31": "1x8",
+    "INFINILM_IX_SUM32": "0x8",
+    "INFINILM_IX_SUM33": "0x8",
+    "INFINILM_IX_SUM34": "0x8",
+    "INFINILM_IX_SUM35": "0x8",
+    "INFINILM_IX_SUM36": "0x8",
+    "INFINILM_IX_SUM37": "0x8",
+    "INFINILM_IX_SUM38": "0x8",
+    "INFINILM_IX_SUM39": "1x8",
+    "INFINILM_IX_SUM40": "0x8",
+    "INFINILM_IX_SUM41": "1x8",
+    "INFINILM_IX_SUM42": "0x8",
+    "INFINILM_IX_SUM43": "0x8",
+    "INFINILM_IX_SUM44": "4x8",
+    "INFINILM_IX_SUM45": "0x8",
+    "INFINILM_IX_SUM46": "1x8",
+    "INFINILM_IX_SUM47": "1x8",
+    "INFINILM_IX_SUM48": "0x8",
+    "INFINILM_IX_SUM49": "0x8",
+    "INFINILM_IX_SUM50": "1x8",
+    "INFINILM_IX_SUM51": "0x8",
+    "INFINILM_IX_SUM52": "0x8",
+    "INFINILM_IX_SUM53": "0x8",
+    "INFINILM_IX_SUM54": "1x8",
+    "INFINILM_IX_SUM55": "1x8",
+    "INFINILM_IX_SUM56": "0x8",
+    "INFINILM_IX_SUM57": "0x8",
+    "INFINILM_IX_SUM58": "1x8",
+    "INFINILM_IX_SUM59": "0x8",
+    "INFINILM_IX_SUM60": "1x8",
+    "INFINILM_IX_SUM61": "1x8",
+    "INFINILM_IX_SUM62": "1x8",
+    "INFINILM_IX_SUM63": "1x8",
+    "INFINILM_IX_SUM64": "2x8",
+    "INFINILM_IX_SUM65": "1x8",
+    "INFINILM_IX_SUM66": "0x8",
+    "INFINILM_IX_SUM67": "1x8",
+    "INFINILM_IX_SUM68": "1x8",
+    "INFINILM_IX_SUM69": "0x8",
+    "INFINILM_IX_SUM70": "0x8",
+    "INFINILM_IX_SUM71": "0x8",
+    "INFINILM_IX_SUM72": "1x8",
+    "INFINILM_IX_SUM73": "0x8",
+    "INFINILM_IX_SUM74": "0x8",
+    "INFINILM_IX_SUM75": "4x8",
+    "INFINILM_IX_SUM76": "0x8",
+    "INFINILM_IX_SUM77": "2x8",
+    "INFINILM_IX_SUM78": "0x8",
+    "INFINILM_IX_SUM79": "0x8",
+    "INFINILM_IX_SUM80": "1x8",
+    "INFINILM_IX_SUM81": "1x8",
+    "INFINILM_IX_SUM82": "2x8",
+    "INFINILM_IX_SUM83": "0x8",
+    "INFINILM_IX_SUM84": "0x8",
+    "INFINILM_IX_SUM85": "4x8",
+    "INFINILM_IX_SUM86": "0x8",
+    "INFINILM_IX_SUM87": "0x8",
+    "INFINILM_IX_SUM88": "0x8",
+    "INFINILM_IX_SUM89": "0x8",
+    "INFINILM_IX_SUM90": "1x8",
+    "INFINILM_IX_SUM91": "0x8",
+    "INFINILM_IX_SUM92": "1x8",
+    "INFINILM_IX_SUM93": "1x8",
+    "INFINILM_IX_SUM94": "0x8",
+    "INFINILM_IX_SUM95": "0x8",
+    "INFINILM_IX_SUM96": "0x8",
+    "INFINILM_IX_SUM97": "2x8",
+    "INFINILM_IX_SUM98": "1x8",
+    "INFINILM_IX_SUM99": "1x8",
+    "INFINILM_IX_SUM_NORM": "1"
+  },
+  "changes": {
+    "changed_predictions": 163,
+    "wrong_to_right": 55,
+    "right_to_wrong": 49
+  },
+  "reference": {
+    "correct": 11080,
+    "subjects": 57,
+    "total": 14042,
+    "revisions": {
+      "InfiniLM": "c07007dde1db10ca005f0c8d9976eb64f0c0ed18",
+      "InfiniOps": "b69d51be3cab011be160bd5bd22e0496b7f2eb1a",
+      "NineToothed": "4295e9c767805b619418f9ab8d0692f186772b1b"
+    },
+    "sha256": {
+      "extension": "08642b540fd7c55e71b772f2d39b816137b8121f1f2d70557342d80354b936be",
+      "libinfiniccl.so": "be70deb21eb1b6a8292c8ea8ea254b4bbd468f1077688cca3b5a35b3ded8848f",
+      "libinfinilm_runtime.so": "0740c7008c177329655ea671d9fbcf19e75edb8bae8b637129cfbca8e88c94d1",
+      "libinfiniops.so": "962fc4d1497f9ba6467c64d0b539c9128a74f9775e823c51cdc3ffd44a45b231",
+      "libinfinirt.so": "941e7f44ee07638d762dda84f70698bf563fd2a9292abdace34ec2b808701a24"
+    },
+    "points": [
+      {
+        "shape": [
+          1,
+          32,
+          32
+        ],
+        "elapsed_ms": "2518.56",
+        "ttft_ms": "227.8",
+        "prefill_tps": "140.47",
+        "itl_ms": "73.9",
+        "decode_tps": "13.53",
+        "total_ms": "2518.82"
+      },
+      {
+        "shape": [
+          1,
+          32,
+          1024
+        ],
+        "elapsed_ms": "83588.86",
+        "ttft_ms": "227.9",
+        "prefill_tps": "140.41",
+        "itl_ms": "81.49",
+        "decode_tps": "12.27",
+        "total_ms": "83591.32"
+      },
+      {
+        "shape": [
+          1,
+          1024,
+          32
+        ],
+        "elapsed_ms": "5130.85",
+        "ttft_ms": "2026.8",
+        "prefill_tps": "505.23",
+        "itl_ms": "100.13",
+        "decode_tps": "9.99",
+        "total_ms": "5131.28"
+      },
+      {
+        "shape": [
+          1,
+          1024,
+          1024
+        ],
+        "elapsed_ms": "113736.8",
+        "ttft_ms": "1902.03",
+        "prefill_tps": "538.37",
+        "itl_ms": "109.32",
+        "decode_tps": "9.15",
+        "total_ms": "113739.17"
+      },
+      {
+        "shape": [
+          16,
+          32,
+          32
+        ],
+        "elapsed_ms": "3113.46",
+        "ttft_ms": "423.22",
+        "prefill_tps": "1209.77",
+        "itl_ms": "86.78",
+        "decode_tps": "184.37",
+        "total_ms": "3113.77"
+      },
+      {
+        "shape": [
+          16,
+          32,
+          1024
+        ],
+        "elapsed_ms": "138223.69",
+        "ttft_ms": "422.99",
+        "prefill_tps": "1210.43",
+        "itl_ms": "134.7",
+        "decode_tps": "118.78",
+        "total_ms": "138226.49"
+      },
+      {
+        "shape": [
+          16,
+          1024,
+          32
+        ],
+        "elapsed_ms": "15497.07",
+        "ttft_ms": "9205.32",
+        "prefill_tps": "1779.84",
+        "itl_ms": "202.96",
+        "decode_tps": "78.83",
+        "total_ms": "15497.57"
+      },
+      {
+        "shape": [
+          16,
+          1024,
+          1024
+        ],
+        "elapsed_ms": "265071.41",
+        "ttft_ms": "9103.52",
+        "prefill_tps": "1799.74",
+        "itl_ms": "250.21",
+        "decode_tps": "63.95",
+        "total_ms": "265074.43"
+      }
+    ]
+  },
+  "candidate": {
+    "correct": 11086,
+    "subjects": 57,
+    "total": 14042,
+    "revisions": {
+      "InfiniLM": "70d42f7466b2418aa16e0ef03d82aaa0f70fe516",
+      "InfiniOps": "c6d687663eacc7ffeda59c0a4027fb223ecab276",
+      "NineToothed": "98d0e9ddef0168613e9ddd2d0abedb3405a38910"
+    },
+    "sha256": {
+      "extension": "1ae392589f028944581479956ccdc43e722afb8b8d2d7d344a4fe913d0767f9d",
+      "libinfiniccl.so": "be70deb21eb1b6a8292c8ea8ea254b4bbd468f1077688cca3b5a35b3ded8848f",
+      "libinfinilm_nt_biv150.so": "7d3a0884817a2e61b2f08b7d962f3fa9da7ac01a5d0530dd3fdd6bd65d0529f4",
+      "libinfinilm_nt_experts.so": "35d271b0c801ef9948aef0405715ea8dbfe197c01e1cfbd39323ededd0be9b29",
+      "libinfinilm_nt_peer.so": "0e4ce6761858ce91046c70d4839bf71ecfa7838d824703f65b0bcc54eb163b34",
+      "libinfinilm_nt_prompt.so": "340c324309673694cd32115adfa20616e8466aebeeea0ddd38bfd7b89a6e55a3",
+      "libinfinilm_runtime.so": "9ddafb6bed86e68ebb575025d8683deb6e80c56eae94e6dc3ee2fd3ff3f864dc",
+      "libinfiniops.so": "b639c72d05353989ffe5eb25030b998141aed8bb4f08902e53970f606cea7bae",
+      "libinfinirt.so": "941e7f44ee07638d762dda84f70698bf563fd2a9292abdace34ec2b808701a24"
+    },
+    "points": [
+      {
+        "shape": [
+          1,
+          32,
+          32
+        ],
+        "elapsed_ms": "252.31",
+        "ttft_ms": "28.79",
+        "prefill_tps": "1111.63",
+        "itl_ms": "7.21",
+        "decode_tps": "138.69",
+        "total_ms": "252.45"
+      },
+      {
+        "shape": [
+          1,
+          32,
+          1024
+        ],
+        "elapsed_ms": "6965.97",
+        "ttft_ms": "27.16",
+        "prefill_tps": "1178.26",
+        "itl_ms": "6.78",
+        "decode_tps": "147.43",
+        "total_ms": "6967.64"
+      },
+      {
+        "shape": [
+          1,
+          1024,
+          32
+        ],
+        "elapsed_ms": "494.55",
+        "ttft_ms": "280.04",
+        "prefill_tps": "3656.62",
+        "itl_ms": "6.92",
+        "decode_tps": "144.52",
+        "total_ms": "494.81"
+      },
+      {
+        "shape": [
+          1,
+          1024,
+          1024
+        ],
+        "elapsed_ms": "8230.5",
+        "ttft_ms": "229.12",
+        "prefill_tps": "4469.23",
+        "itl_ms": "7.82",
+        "decode_tps": "127.85",
+        "total_ms": "8232.12"
+      },
+      {
+        "shape": [
+          16,
+          32,
+          32
+        ],
+        "elapsed_ms": "496.21",
+        "ttft_ms": "86.06",
+        "prefill_tps": "5949.46",
+        "itl_ms": "13.23",
+        "decode_tps": "1209.31",
+        "total_ms": "496.54"
+      },
+      {
+        "shape": [
+          16,
+          32,
+          1024
+        ],
+        "elapsed_ms": "13932.85",
+        "ttft_ms": "84.52",
+        "prefill_tps": "6057.69",
+        "itl_ms": "13.54",
+        "decode_tps": "1181.95",
+        "total_ms": "13935.21"
+      },
+      {
+        "shape": [
+          16,
+          1024,
+          32
+        ],
+        "elapsed_ms": "1069.93",
+        "ttft_ms": "647.74",
+        "prefill_tps": "25294.21",
+        "itl_ms": "13.62",
+        "decode_tps": "1174.81",
+        "total_ms": "1070.24"
+      },
+      {
+        "shape": [
+          16,
+          1024,
+          1024
+        ],
+        "elapsed_ms": "14784.78",
+        "ttft_ms": "583.02",
+        "prefill_tps": "28102.12",
+        "itl_ms": "13.88",
+        "decode_tps": "1152.53",
+        "total_ms": "14786.38"
+      }
+    ]
+  }
+}

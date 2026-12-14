@@ -32,7 +32,7 @@ git clone --branch "$branch" https://github.com/owpeter/ninetoothed_2026autumn.g
 git -C ops checkout --detach c6d687663eacc7ffeda59c0a4027fb223ecab276
 git -C nt checkout --detach 98d0e9ddef0168613e9ddd2d0abedb3405a38910
 # 保留发布分支的 dispatch.json 与报告，并核对其余实测代码
-git -C model diff --exit-code 3af989befb94455412787085c9966770acff0403 HEAD -- \
+git -C model diff --exit-code 70d42f7466b2418aa16e0ef03d82aaa0f70fe516 HEAD -- \
     csrc python xmake.lua examples/bench.py test/bench/test_benchmark.py scripts/ninetoothed \
     ':(exclude)scripts/ninetoothed/biv150/dispatch.json' \
     ':(exclude)scripts/ninetoothed/biv150/README.md'
@@ -92,6 +92,13 @@ cmake --install build-headers
 ```
 
 ## 从源码构建
+
+分组投影的 6 个九齿内核使用选型时的实现和编译器。请保留 `ops`、`nt` 两个克隆的完整分支历史。[构建脚本](build_aot.py) 通过 `git archive` 在构建目录内读取下列祖先提交并校验算子源码，编译进程相互独立，无需切换工作区或联网下载旧包。
+
+| 九齿分组投影 | 内核数 | InfiniOps | NineToothed |
+| --- | ---: | --- | --- |
+| 门控和普通下投影 | 3 | `fd058460ad769ae5c78fa40aa427004604ebf1ea` | `acbd46106279263c816403185cc79151caa2bdde` |
+| 只处理有效块的下投影 | 3 | `b4b085df7960e334a2db6dbcabd0a100eeac9619` | `19bf21b25b713b5bd4402836e6dde639bb078dfe` |
 
 ```bash
 export LD_LIBRARY_PATH="$INFINI_ROOT/lib:$LD_LIBRARY_PATH"
