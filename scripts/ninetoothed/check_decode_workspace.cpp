@@ -1,0 +1,107 @@
+#include "../../csrc/models/qwen3_next/nt_decode_workspace.hpp"
+#include <cassert>
+#include <cstdio>
+#include <memory>
+#include <thread>
+#include <vector>
+
+namespace {
+using Shape = std::vector<std::size_t>;
+struct Runtime {
+    int index;
+    int calls = 0;
+    int device() const { return index; }
+};
+
+struct Data {
+    Shape dims;
+    int kind, index;
+    bool dense = true;
+    const Shape &shape() const { return dims; }
+    int dtype() const { return kind; }
+    int device() const { return index; }
+    bool is_contiguous() const { return dense; }
+};
+
+struct Tensor : std::shared_ptr<Data> {
+    static Tensor empty(Runtime &r, const Shape &s, int kind) {
+        ++r.calls;
+        Tensor t;
+        t.reset(new Data{s, kind, r.index});
+        return t;
+    }
+};
+
+using namespace infinilm::ix;
+using Work = StepWorkspace<Tensor, Shape>;
+
+void exercise(int rank) {
+    Runtime r{rank}, other{rank};
+    for (auto n : {1u, 16u}) {
+        auto take = [&](Temporary slot) { return Work::get(r, n, slot, {n, 10}, 4); };
+        assert(!Work::active(&r, n));
+        std::weak_ptr<Data> previous;
+        for (int forward = 0; forward < 12; ++forward) {
+            assert(previous.expired());
+            Work step(&r, n);
+            assert(Work::active(&r, n));
+            assert(!Work::active(&other, n));
+            assert(!Work::active(&r, n + 1));
+            const int begin = r.calls;
+            for (int layer = 0; layer < 48; ++layer) {
+                auto ids = take(Temporary::Ids);
+                auto scores = take(Temporary::Scores);
+                assert(ids != scores);
+                if (layer) assert(previous.lock() == ids);
+                previous = ids;
+                if (!layer) {
+                    assert(take(Temporary::Ids) != ids); // live owner
+                    assert(Work::get(other, n, Temporary::Scores, {n, 10}, 4) != scores);
+                }
+            }
+            assert(r.calls - begin == 3 && step.hits() == 94);
+            const auto *original = previous.lock().get();
+            assert(Work::get(r, n, Temporary::Ids, {n, 11}, 4).get() != original);
+            assert(Work::get(r, n, Temporary::Ids, {n, 10}, 7).get() != original);
+            previous.lock()->dense = false;
+            assert(take(Temporary::Ids).get() != original);
+            previous.lock()->dense = true;
+            ++r.index;
+            assert(take(Temporary::Ids).get() != original);
+            --r.index;
+            assert(step.hits() == 94);
+            try {
+                Work nested(nullptr, n);
+                assert(!Work::active(&r, n));
+                auto fresh = take(Temporary::Ids);
+                assert(previous.lock() != fresh);
+                Work enabled(&other, n);
+                assert(!Work::active(&r, n) && Work::active(&other, n));
+                throw 1;
+            } catch (int) {}
+            assert(Work::active(&r, n));
+            auto recovered = take(Temporary::Ids);
+            assert(previous.lock() == recovered && step.hits() == 95);
+        }
+        assert(previous.expired());
+    }
+}
+} // namespace
+
+int main() {
+    for (unsigned n = 0; n < 256; ++n) {
+        using infinilm::ix::use_workspace;
+        assert(!use_workspace(n, nullptr) && !use_workspace(n, "off"));
+        assert(use_workspace(n, "single") == (n == 1));
+        assert(use_workspace(n, "batch") == (n == 16));
+        assert(use_workspace(n, "both") == (n == 1 || n == 16));
+    }
+    bool rejected = false;
+    try { (void)infinilm::ix::use_workspace(1, "all"); }
+    catch (const std::invalid_argument &) { rejected = true; }
+    assert(rejected);
+    std::array<std::thread, 8> workers;
+    for (int i = 0; i < 8; ++i) workers[i] = std::thread(exercise, i);
+    for (auto &w : workers) w.join();
+    std::puts("step workspace: 8 workers x 2 sizes x 12 forwards x 48 layers");
+}

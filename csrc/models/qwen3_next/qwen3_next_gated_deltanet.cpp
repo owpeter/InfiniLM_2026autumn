@@ -1,4 +1,7 @@
 #include "nt_ix_phase.hpp"
+#ifdef INFINILM_NT_IX_DECODE_STORAGE
+#include "nt_decode_workspace.hpp"
+#endif
 #include "nt_ix_final_norm.hpp"
 #ifdef INFINILM_NT_IX_TUNED
 #include "nt_ix_tuned.h"
@@ -433,8 +436,15 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
                 // The one-row layout stores QKV, Z and the two four-head projections.
                 // Views keep the same allocation alive through the recurrent consumer.
                 auto packed = Tensor::empty(runtime, {1544}, DataType::kBFloat16);
+#ifdef INFINILM_NT_IX_DECODE_STORAGE
+                packed_g = ix::DecodeWorkspace::get(runtime, seq_len, ix::Temporary::Decay,
+                                                   {1, 1, 4}, DataType::kFloat32);
+                packed_beta = ix::DecodeWorkspace::get(runtime, seq_len, ix::Temporary::Beta,
+                                                      {1, 1, 4}, DataType::kFloat32);
+#else
                 packed_g = Tensor::empty(runtime, {1, 1, 4}, DataType::kFloat32);
                 packed_beta = Tensor::empty(runtime, {1, 1, 4}, DataType::kFloat32);
+#endif
                 conv_qkv = packed->narrow({{0, 0, 1024}})->as_strided({1, 1, 1024}, {1024, 1024, 1});
                 z = packed->narrow({{0, 1024, 512}})->as_strided({1, 1, 512}, {512, 512, 1});
                 const int rc = ix_stream(runtime.stream(), state->size(0), hidden_states->data(),
@@ -514,8 +524,15 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
                 } else
 #endif
                 {
+#ifdef INFINILM_NT_IX_DECODE_STORAGE
+                    packed_g = ix::DecodeWorkspace::get(runtime, seq_len, ix::Temporary::Decay,
+                                                       {seq_len, 1, 4}, DataType::kFloat32);
+                    packed_beta = ix::DecodeWorkspace::get(runtime, seq_len, ix::Temporary::Beta,
+                                                          {seq_len, 1, 4}, DataType::kFloat32);
+#else
                     packed_g = Tensor::empty(runtime, {seq_len, 1, 4}, DataType::kFloat32);
                     packed_beta = Tensor::empty(runtime, {seq_len, 1, 4}, DataType::kFloat32);
+#endif
                     const int rc = ix_delta(runtime.stream(), seq_len, state->size(0), packed->data(), weight->data(),
                         state->data(), cu->data(), first->data(), last->data(), a_log->data(), bias->data(),
                         conv_qkv->data(), packed_g->data(), packed_beta->data(), z->data());
@@ -551,6 +568,72 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
         conv_qkv = this->conv1d_->forward(qkv, forward_context);
     }
 
+#if defined(INFINILM_NT_IX_STEP) && defined(INFINILM_NT_IX_HEADS)
+    auto packed_recurrence = [&](infinilm::runtime::Tensor delta_out) -> std::optional<infinilm::runtime::Tensor> {
+        // packed_g is produced exclusively by the contiguous TP8 packed
+        // convolution above, with INT32 state descriptors on this device.
+        if (packed_g && runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
+            && !runtime.isGraphRecording() && local_num_key_heads_ == 2 && local_num_value_heads_ == 4
+            && key_head_dim_ == 128 && value_head_dim_ == 128 && ix_step_mode(seq_len)) {
+            using namespace infinilm::runtime;
+            const auto &g = packed_g;
+            const auto &beta = packed_beta;
+            auto ssm_state = forward_context.ssm_state_vec[layer_idx_];
+            const auto &delta_initial_indices = mamba_metadata.init_state_indices.value();
+            const auto &delta_final_indices = mamba_metadata.final_state_indices.value();
+            const auto valid = [&](const Tensor &t, DataType dtype, size_t count) {
+                return t && t->device() == device_ && t->dtype() == dtype
+                    && t->is_contiguous() && t->numel() == count;
+            };
+            if (valid(conv_qkv, DataType::kBFloat16, seq_len * 1024)
+                && valid(g, DataType::kFloat32, seq_len * 4) && valid(beta, DataType::kFloat32, seq_len * 4)
+                && valid(z, DataType::kBFloat16, seq_len * 512) && norm_->eps() > 0
+                && valid(norm_->weight(), DataType::kBFloat16, 128)
+                && valid(delta_initial_indices, DataType::kInt32, seq_len)
+                && valid(delta_final_indices, DataType::kInt32, seq_len)
+                && ssm_state && ssm_state->ndim() == 4 && ssm_state->size(0) && ssm_state->size(1) == 4
+                && ssm_state->size(2) == 128 && ssm_state->size(3) == 128
+                && valid(ssm_state, DataType::kBFloat16, ssm_state->size(0) * 65536)) {
+#ifdef INFINILM_NT_IX_DECODE_STORAGE
+                if (!delta_out)
+                    delta_out = ix::DecodeWorkspace::get(runtime, seq_len, ix::Temporary::Recurrent,
+                                                        {seq_len, 1, 4, 128}, DataType::kBFloat16);
+                auto gated = ix::DecodeWorkspace::get(runtime, seq_len, ix::Temporary::Gated, z->shape(), z->dtype());
+#else
+                auto gated = Tensor::empty(runtime, z->shape(), z->dtype());
+#endif
+                const int rc = ix_step(runtime.stream(), seq_len, ssm_state->size(0), static_cast<float>(norm_->eps()),
+                                       conv_qkv->data(), g->data(), beta->data(), ssm_state->data(),
+                                       delta_initial_indices->data(), delta_final_indices->data(), z->data(),
+                                       norm_->weight()->data(), delta_out->data(), gated->data());
+                if (rc) throw std::runtime_error("packed DeltaNet step failed: " + std::to_string(rc));
+#ifdef INFINILM_NT_IX_STEP_TRIAL
+                if (trial_arm.load(std::memory_order_relaxed) >= 0)
+                    usage.at(device_.index()).normal.fetch_add(1, std::memory_order_relaxed);
+#endif
+                static std::once_flag reported;
+                std::call_once(reported, [=] {
+                    std::fprintf(stderr, "[ix-step] active %llu mode %d\n",
+                                 static_cast<unsigned long long>(seq_len), ix_step_mode(seq_len));
+                });
+                INFINILM_TRACE_OP(NineToothedDeltaStep, gated);
+                IX_PHASE_MARK("recurrence");
+#ifdef INFINILM_NT_IX_PEER_NORM
+                if (adjacent) return adjacent->project(runtime, *out_proj_, gated);
+#endif
+                return out_proj_->forward(runtime, gated);
+            }
+        }
+        return {};
+    };
+#ifdef INFINILM_NT_IX_DECODE_STORAGE
+    // The packed step consumes the Q/K/V layout directly. Only build the
+    // six individual views if this step has to fall back to the generic op.
+    if (is_decode && packed_g && ix::DecodeWorkspace::active(&runtime, seq_len)) {
+        if (auto result = packed_recurrence({})) return *result;
+    }
+#endif
+#endif
     auto q = conv_qkv->narrow({{2, 0, local_key_dim_}});
     auto k = conv_qkv->narrow({{2, local_key_dim_, local_key_dim_}});
     auto v = conv_qkv->narrow({{2, local_key_dim_ * 2, local_value_dim_}});
@@ -608,48 +691,7 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
             }
         }
 #if defined(INFINILM_NT_IX_STEP) && defined(INFINILM_NT_IX_HEADS)
-        // packed_g is produced exclusively by the contiguous TP8 packed
-        // convolution above, with INT32 state descriptors on this device.
-        if (packed_g && runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
-            && !runtime.isGraphRecording() && local_num_key_heads_ == 2 && local_num_value_heads_ == 4
-            && key_head_dim_ == 128 && value_head_dim_ == 128 && ix_step_mode(seq_len)) {
-            using namespace infinilm::runtime;
-            const auto valid = [&](const Tensor &t, DataType dtype, size_t count) {
-                return t && t->device() == device_ && t->dtype() == dtype
-                    && t->is_contiguous() && t->numel() == count;
-            };
-            if (valid(conv_qkv, DataType::kBFloat16, seq_len * 1024)
-                && valid(g, DataType::kFloat32, seq_len * 4) && valid(beta, DataType::kFloat32, seq_len * 4)
-                && valid(z, DataType::kBFloat16, seq_len * 512) && norm_->eps() > 0
-                && valid(norm_->weight(), DataType::kBFloat16, 128)
-                && valid(delta_initial_indices, DataType::kInt32, seq_len)
-                && valid(delta_final_indices, DataType::kInt32, seq_len)
-                && ssm_state->ndim() == 4 && ssm_state->size(0) && ssm_state->size(1) == 4
-                && ssm_state->size(2) == 128 && ssm_state->size(3) == 128
-                && valid(ssm_state, DataType::kBFloat16, ssm_state->size(0) * 65536)) {
-                auto gated = Tensor::empty(runtime, z->shape(), z->dtype());
-                const int rc = ix_step(runtime.stream(), seq_len, ssm_state->size(0), static_cast<float>(norm_->eps()),
-                                       conv_qkv->data(), g->data(), beta->data(), ssm_state->data(),
-                                       delta_initial_indices->data(), delta_final_indices->data(), z->data(),
-                                       norm_->weight()->data(), delta_out->data(), gated->data());
-                if (rc) throw std::runtime_error("packed DeltaNet step failed: " + std::to_string(rc));
-#ifdef INFINILM_NT_IX_STEP_TRIAL
-                if (trial_arm.load(std::memory_order_relaxed) >= 0)
-                    usage.at(device_.index()).normal.fetch_add(1, std::memory_order_relaxed);
-#endif
-                static std::once_flag reported;
-                std::call_once(reported, [=] {
-                    std::fprintf(stderr, "[ix-step] active %llu mode %d\n",
-                                 static_cast<unsigned long long>(seq_len), ix_step_mode(seq_len));
-                });
-                INFINILM_TRACE_OP(NineToothedDeltaStep, gated);
-                IX_PHASE_MARK("recurrence");
-#ifdef INFINILM_NT_IX_PEER_NORM
-                if (adjacent) return adjacent->project(runtime, *out_proj_, gated);
-#endif
-                return out_proj_->forward(runtime, gated);
-            }
-        }
+        if (auto result = packed_recurrence(delta_out)) return *result;
 #endif
         infinilm::execution::submit<infini::ops::RecurrentGatedDeltaRule>(
             runtime, infinilm::execution::RecordingPolicy::HostOnly,

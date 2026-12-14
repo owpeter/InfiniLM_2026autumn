@@ -1,4 +1,7 @@
 #include "nt_ix_phase.hpp"
+#ifdef INFINILM_NT_IX_DECODE_STORAGE
+#include "nt_decode_workspace.hpp"
+#endif
 #include "nt_ix_final_norm.hpp"
 #include "qwen3_next_sparse_moe_block.hpp"
 #include "../../layers/mlp/fused_activation.hpp"
@@ -214,10 +217,17 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
             auto projection = layers::linear::dense_projection(
                 runtime, hidden_states_reshaped, packed_router_weight_, std::nullopt);
             IX_PHASE_MARK("router_projection");
+#ifdef INFINILM_NT_IX_DECODE_STORAGE
+            auto ids = ix::DecodeWorkspace::get(runtime, count, ix::Temporary::Ids, {count, 10}, DataType::kInt32);
+            auto scores = ix::DecodeWorkspace::get(runtime, count, ix::Temporary::Scores, {count, 10}, DataType::kFloat32);
+            auto act = ix::DecodeWorkspace::get(runtime, count, ix::Temporary::Activation, {count, 64}, DataType::kBFloat16);
+            auto logit = ix::DecodeWorkspace::get(runtime, count, ix::Temporary::Logit, {count, 1}, DataType::kBFloat16);
+#else
             auto ids = alloc(10, DataType::kInt32);
             auto scores = alloc(10, DataType::kFloat32);
             auto act = alloc(64);
             auto logit = alloc(1);
+#endif
             auto mixed = alloc(2048);
             const int mode = ix::enabled(ix::VectorTopK) ? 2 : ix::enabled(ix::KeyedTopK) ? 1 : 0;
             auto stream = runtime.stream();
@@ -226,7 +236,12 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
             if (routing) throw std::runtime_error("TP8 fused router: " + std::to_string(routing));
             IX_PHASE_MARK("topk");
             if (direct) {
+#ifdef INFINILM_NT_IX_DECODE_STORAGE
+                auto scratch = ix::DecodeWorkspace::get(runtime, count, ix::Temporary::Experts,
+                                                        {count, 10 * ix::scratch_width}, DataType::kBFloat16);
+#else
                 auto scratch = alloc(10 * ix::scratch_width);
+#endif
                 const bool grouped = count == 16 && ix::enabled(ix::MatchExperts);
                 int rc;
 #ifdef INFINILM_NT_IX_SMALL

@@ -1,4 +1,8 @@
 #include "nt_ix_phase.hpp"
+#ifdef INFINILM_NT_IX_DECODE_STORAGE
+#include "nt_decode_workspace.hpp"
+#include <cstdio>
+#endif
 #ifdef INFINILM_NT_IX_EQUAL_ROWS
 #include "nt_prompt_ranges.h"
 #endif
@@ -99,7 +103,7 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
     const infinilm::InfinilmModel::Input &input, global_state::ForwardContext &forward_context,
     infinilm::runtime::Tensor *ids) const {
 #endif
-#if defined(INFINILM_NT_IX_CODEC) || defined(INFINILM_NT_IX_EQUAL_ROWS)
+#if defined(INFINILM_NT_IX_CODEC) || defined(INFINILM_NT_IX_EQUAL_ROWS) || defined(INFINILM_NT_IX_DECODE_STORAGE)
     const auto offset_count = input.input_offsets && *input.input_offsets
                                   ? (*input.input_offsets)->numel()
                                   : 0;
@@ -116,7 +120,29 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
     infinilm::ix_clock::Forward timer(clock_runtime.stream(), clock_runtime.device().index(),
         offsets ? offsets - 1 : 0, forward_context.attn_metadata.max_query_length);
 #endif
+#ifdef INFINILM_NT_IX_DECODE_STORAGE
+    auto &storage_runtime = forward_context.require_runtime();
+    const std::size_t decode_rows = offset_count > 1 ? offset_count - 1 : 0;
+    const bool use_storage = ix::use_workspace(decode_rows, std::getenv("INFINILM_IX_DECODE_STORAGE"))
+                             && input.input_ids && *input.input_ids && (*input.input_ids)->numel() == decode_rows
+                             && input.block_tables && !input.sample_all_positions && !input.target_hidden_states
+                             && storage_runtime.device().type() == runtime::Device::Type::kIluvatar
+                             && !storage_runtime.isGraphRecording()
+                             && storage_runtime.graphCaptureState() == execution::graph::GraphManager::CaptureState::kInactive;
+    ix::DecodeWorkspace workspace(use_storage ? &storage_runtime : nullptr, decode_rows);
+#endif
     auto hidden_states = model_->forward(input, forward_context);
+#ifdef INFINILM_NT_IX_DECODE_STORAGE
+    if (workspace.hits()) {
+        static thread_local bool reported[2]{};
+        auto &seen = reported[decode_rows == 16];
+        if (!seen) {
+            std::fprintf(stderr, "[ix-storage] rows=%zu reused=%zu device=%d\n", decode_rows,
+                         workspace.hits(), static_cast<int>(storage_runtime.device().index()));
+            seen = true;
+        }
+    }
+#endif
 #ifdef INFINILM_NT_IX_PHASE_CLOCK
     infinilm::ix_clock::head(hidden_states->numel() / 2048);
 #endif
