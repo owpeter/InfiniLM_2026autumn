@@ -1,4 +1,7 @@
 #include "nt_ix_phase.hpp"
+#ifdef INFINILM_NT_IX_EQUAL_ROWS
+#include "nt_prompt_ranges.h"
+#endif
 #include "qwen3_next_for_causal_lm.hpp"
 #include "../../global_state/forward_context.hpp"
 #include "../models_registry.hpp"
@@ -96,10 +99,15 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
     const infinilm::InfinilmModel::Input &input, global_state::ForwardContext &forward_context,
     infinilm::runtime::Tensor *ids) const {
 #endif
-#ifdef INFINILM_NT_IX_CODEC
+#if defined(INFINILM_NT_IX_CODEC) || defined(INFINILM_NT_IX_EQUAL_ROWS)
     const auto offset_count = input.input_offsets && *input.input_offsets
                                   ? (*input.input_offsets)->numel()
                                   : 0;
+#endif
+#ifdef INFINILM_NT_IX_EQUAL_ROWS
+    ix_grouped::RequestScope grouped_requests(offset_count ? offset_count - 1 : 0);
+#endif
+#ifdef INFINILM_NT_IX_CODEC
     engine::distributed::PromptCodecScope codec_scope(offset_count ? offset_count - 1 : 0);
 #endif
 #ifdef INFINILM_NT_IX_PHASE_CLOCK

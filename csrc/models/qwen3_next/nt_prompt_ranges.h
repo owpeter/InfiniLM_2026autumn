@@ -33,6 +33,26 @@ inline bool can_split(Count n, const char* plan) {
     return std::strcmp(plan, n < 2048 ? "m16ki1a128" : "m64ki5a256") == 0;
 }
 
+// Never pay for a cross-request equality pass on a single request or
+// single-token decode. Matching only changes the local projection plan.
+inline constexpr bool can_match(Count tokens, Count requests) {
+    return tokens >= 512 && tokens <= infinilm::nt_prompt::kLimit
+        && requests >= 2 && requests <= tokens / 2;
+}
+
+// The projection library owns the worker-local metadata. Neither inputs
+// nor tensor addresses survive a forward, including on early returns.
+extern "C" Count ix_swap_prompt_requests(Count requests) noexcept;
+class RequestScope {
+public:
+    explicit RequestScope(Count requests) noexcept : previous_(ix_swap_prompt_requests(requests)) {}
+    ~RequestScope() { ix_swap_prompt_requests(previous_); }
+    RequestScope(const RequestScope &) = delete;
+    RequestScope &operator=(const RequestScope &) = delete;
+private:
+    Count previous_;
+};
+
 inline constexpr Count kBuckets = 32768;
 // Leaders, keys, owners and per-route immutable ranks, in int32 units.
 inline constexpr Count match_storage(Count n) { return kBuckets + 12 * n; }

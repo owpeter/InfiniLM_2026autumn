@@ -10,8 +10,29 @@
 
 using namespace ix_grouped;
 
+namespace ix_grouped {
+static thread_local Count request_count = 0;
+extern "C" Count ix_swap_prompt_requests(Count requests) noexcept {
+    const Count previous = request_count;
+    request_count = requests;
+    return previous;
+}
+} // namespace ix_grouped
+
 int main() {
+    assert(request_count == 0);
+    {
+        RequestScope batch(4);
+        assert(request_count == 4);
+        { RequestScope single(1); assert(request_count == 1); }
+        assert(request_count == 4);
+    }
+    assert(request_count == 0);
     for (Count n = 0; n <= infinilm::nt_prompt::kLimit + 1; ++n) {
+        assert(!can_match(n, 0) && !can_match(n, 1) && !can_match(n, n));
+        assert(!can_match(n, n / 2 + 1));
+        for (Count requests : {2, 16, 31})
+            assert(can_match(n, requests) == (n >= 512 && n <= infinilm::nt_prompt::kLimit));
         assert(!can_split(n, nullptr) && !can_split(n, "other"));
         assert(!can_split(n, "m16ki1a128-extra") && !can_split(n, "m64ki5a25"));
         assert(can_split(n, "m16ki1a128") == (n == 512 || n == 1024));

@@ -7,6 +7,15 @@
 extern "C" int IX_MATCH_ROWS(void*, NineToothedTensor, NineToothedTensor,
                              NineToothedTensor, NineToothedTensor);
 
+namespace ix_grouped {
+static thread_local Count request_count = 0;
+extern "C" Count ix_swap_prompt_requests(Count requests) noexcept {
+    const Count previous = request_count;
+    request_count = requests;
+    return previous;
+}
+} // namespace ix_grouped
+
 namespace {
 __global__ void propose_rows(const int* ids, int n, int* keys, int* leaders) {
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
@@ -82,7 +91,8 @@ int group_distinct(cudaStream_t s, std::uint64_t tokens, const void* hidden,
 }
 
 bool match_enabled(std::uint64_t tokens, const void* hidden) {
-    if (tokens < 256 || reinterpret_cast<std::uintptr_t>(hidden) % alignof(int)) return false;
+    if (!ix_grouped::can_match(tokens, ix_grouped::request_count)
+        || reinterpret_cast<std::uintptr_t>(hidden) % alignof(int)) return false;
     static const bool enabled = [] {
         const char* choice = std::getenv("INFINILM_IX_EQUAL_ROWS");
         if (!choice || std::strcmp(choice, "1") != 0) return false;
