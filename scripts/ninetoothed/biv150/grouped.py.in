@@ -1,0 +1,86 @@
+"""TP8 long prompts. Row grouping, launch geometry and slices are fixed at AOT."""
+import ninetoothed.language as ntl
+from ninetoothed import Tensor
+
+
+def gate_arrangement(x, w, sorted_ids, experts, total, act):
+    w = w.tile((1, 1, $K))
+    w.dtype = w.dtype.squeeze((0, 1))
+    return x, w, sorted_ids, experts, total, act.tile(($M, 64))
+
+
+def gate_application(x, w, sorted_ids, experts, total, act):
+    rows = act.offsets(0)
+    channels = act.offsets(1)
+    start = ntl.min(rows, axis=0)
+    expert = experts.source[start // $M]
+    lanes = w.offsets(2) % $K
+    gate = ntl.zeros(act.shape, dtype=ntl.float32)
+    up = ntl.zeros(act.shape, dtype=ntl.float32)
+    if (start < total.source[0]) & (expert >= 0) & (expert < w.source.shape[0]):
+        tokens = sorted_ids.source[rows] // 10
+        for block in range(x.source.shape[1] // $K):
+            keys = block * $K + lanes
+            lhs = x.source[tokens[:, None], keys[None, :]]
+            gate = gate + ntl.dot(lhs, w.source[expert, channels[None, :], keys[:, None]])
+            up = up + ntl.dot(lhs, w.source[expert, channels[None, :] + 64, keys[:, None]])
+    g = gate.to(ntl.bfloat16).to(ntl.float32)
+    u = up.to(ntl.bfloat16).to(ntl.float32)
+    act = u * (g / (1.0 + ntl.exp(-g)))
+
+
+def down_arrangement(act, w, experts, total, out):
+    w = w.tile((1, 1, 64))
+    w.dtype = w.dtype.squeeze((0, 1))
+    return act, w, experts, total, out.tile(($M, $N))
+
+
+def down_application(act, w, experts, total, out):
+    rows = out.offsets(0)
+    channels = out.offsets(1)
+    start = ntl.min(rows, axis=0)
+    expert = experts.source[start // $M]
+    keys = w.offsets(2) % 64
+    acc = ntl.zeros(out.shape, dtype=ntl.float32)
+    if (start < total.source[0]) & (expert >= 0) & (expert < w.source.shape[0]):
+        lhs = act.source[rows[:, None], keys[None, :]]
+        rhs = w.source[expert, channels[None, :], keys[:, None]]
+        acc = ntl.dot(lhs, rhs)
+    out = acc
+
+
+def sum_arrangement(projected, positions, scores, out):
+    out = out.tile((1, $S))
+    out.dtype = out.dtype.squeeze(0)
+    return projected, positions, scores, out
+
+
+def sum_application(projected, positions, scores, out):
+    token = out.offsets(0)
+    channels = out.offsets(1)
+    acc = ntl.zeros(out.shape, dtype=ntl.float32)
+    for slot in range(scores.source.shape[1]):
+        row = positions.source[token, slot]
+        acc = acc + projected.source[row, channels].to(ntl.float32) * scores.source[token, slot]
+    out = acc
+
+
+def premake(op):
+    ids = Tensor(1, dtype="int32")
+    experts = Tensor(1, dtype="int32")
+    total = Tensor(1, dtype="int32")
+    act = Tensor(shape=(None, 64), dtype="bfloat16")
+    projected = Tensor(shape=(None, 1024), dtype="bfloat16")
+    if op == "gate":
+        x = Tensor(shape=(None, 2048), dtype="bfloat16")
+        w = Tensor(shape=(512, 128, 2048), dtype="bfloat16")
+        return gate_arrangement, gate_application, (x, w, ids, experts, total, act)
+    if op == "down":
+        w = Tensor(shape=(512, 1024, 64), dtype="bfloat16")
+        return down_arrangement, down_application, (act, w, experts, total, projected)
+    if op == "sum":
+        positions = Tensor(shape=(None, 10), dtype="int32")
+        scores = Tensor(shape=(None, 10), dtype="float32")
+        out = Tensor(shape=(None, 1024), dtype="bfloat16")
+        return sum_arrangement, sum_application, (projected, positions, scores, out)
+    raise ValueError(op)

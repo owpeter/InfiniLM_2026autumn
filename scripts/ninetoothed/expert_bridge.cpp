@@ -7,6 +7,9 @@
 #ifdef INFINILM_TP8_TILED_DIRECT
 #include "ix_g4k256w1f.h"
 #include "ix_d128k64w4.h"
+#ifdef INFINILM_TP8_DOWN16
+#include "ix_down4_nk_n128k16w2.h"
+#endif
 #endif
 #include "infinilm_tp_expert_sum.h"
 #include "infinilm_packed_shared_router.h"
@@ -48,7 +51,11 @@ extern "C" int infinilm_nt_tp_experts(int device, void* stream, std::uint64_t to
 #endif
     {
         gate = launch_ix_g4k256w1f;
+#ifdef INFINILM_TP8_DOWN16
+        down = tokens == 16 ? launch_ix_down4_nk_n128k16w2 : launch_ix_d128k64w4;
+#else
         down = launch_ix_d128k64w4;
+#endif
     }
 #endif
     int rc = gate(stream, {const_cast<void*>(hidden), hidden_shape, hidden_strides},

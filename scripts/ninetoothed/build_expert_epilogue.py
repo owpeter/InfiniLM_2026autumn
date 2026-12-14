@@ -3,6 +3,7 @@ import argparse
 import importlib.util
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -18,7 +19,11 @@ parser.add_argument('--tp-expert-warps', type=int, choices=(1, 2, 4), default=2)
 parser.add_argument('--direct-compiler', type=Path,
                     help='NineToothed src directory with CoreX alignment support for direct GEMV')
 parser.add_argument('--direct-b16-only', action='store_true')
+parser.add_argument('--biv150-profile', action='store_true',
+                    help='Export headers and use the 128 x 16 routed down projection for TP8 batch 16')
 args = parser.parse_args()
+if args.biv150_profile and not args.direct_compiler:
+    parser.error('--biv150-profile requires --direct-compiler')
 if args.direct_b16_only and not args.direct_compiler:
     parser.error('--direct-b16-only requires --direct-compiler')
 passes = default_spec('triton').passes
@@ -85,6 +90,12 @@ with TemporaryDirectory(dir=args.output_dir) as temp:
         flags.append('-DINFINILM_TP8_TILED_DIRECT')
         if args.direct_b16_only:
             flags.append('-DINFINILM_TP8_TILED_B16_ONLY')
+    if args.biv150_profile:
+        from biv150 import down16
+        down16.build(build)
+        flags.append('-DINFINILM_TP8_DOWN16')
+        for header in build.glob('*.h'):
+            shutil.copy2(header, args.output_dir / header.name)
     library = build / 'libinfinilm_nt_experts.so'
     sources = sorted(p for p in build.glob('*.cpp') if not p.name.endswith('.tmp.cpp'))
     assert sources and (build/'infinilm_moe_shared_gate.h').is_file()
