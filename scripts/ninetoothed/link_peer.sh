@@ -68,6 +68,16 @@ case "${IX_PEER_TRANSPORT:-volatile}" in
         if [[ "$IX_PEER_TRANSPORT" == full-raw* ]]; then flags+=(-DIX_PEER_FULL_RAW); fi
         if [[ "$IX_PEER_TRANSPORT" == full-vote* ]]; then flags+=(-DIX_PEER_VOTE); fi
         ;;
+    vertical-mask|vertical-maskvote|vertical-first|vertical-firstvote)
+        flags=(-DIX_PEER_TRAP -DIX_PEER_SCATTER -DIX_PEER_COLUMNS -DIX_PEER_WARP_RUNS
+               -DIX_PEER_PAIRS -DIX_PEER_PROMPT_BURST=4)
+        if [[ "$IX_PEER_TRANSPORT" == vertical-first* ]]; then
+            flags+=(-DIX_PEER_VERTICAL=2)
+        else
+            flags+=(-DIX_PEER_VERTICAL=1)
+        fi
+        if [[ "$IX_PEER_TRANSPORT" == *vote ]]; then flags+=(-DIX_PEER_VOTE); fi
+        ;;
     row-burst64|row-burst128|row-epoch64|row-epoch128)
         flags=(-DIX_PEER_TRAP -DIX_PEER_SCATTER -DIX_PEER_COLUMNS -DIX_PEER_WARP_RUNS
                -DIX_PEER_PAIRS -DIX_PEER_PROMPT_BURST=4 "-DIX_PEER_ROW_THREADS=${IX_PEER_TRANSPORT##*[a-z]}")
@@ -160,6 +170,8 @@ test "$(grep -Ec ' T launch_sum8_[0-9]+_[0-9]+$' symbols.txt)" = 6
 sha256sum "$aot/manifest.json" "$here/ix_peer.cu" "$here/ix_pair_bits.h" "$here/ix_column_tiles.h" "$inc/nt_ix_peer.h" transport.txt libinfinilm_nt_peer.so > built.sha256
 if [[ ${IX_PEER_TRANSPORT:-} == full-* ]]; then
     sha256sum "$here/ix_prompt_pairs.h" "$here/ix_full_pairs.h" >> built.sha256
+elif [[ ${IX_PEER_TRANSPORT:-} == vertical-* ]]; then
+    sha256sum "$here/ix_prompt_pairs.h" "$here/ix_vertical.h" >> built.sha256
 elif [[ ${IX_PEER_TRANSPORT:-} == row-* ]]; then
     sha256sum "$here/ix_prompt_pairs.h" "$here/ix_row_epoch.h" >> built.sha256
 elif [[ ${IX_PEER_TRANSPORT:-} == prompt-pairs* ]]; then

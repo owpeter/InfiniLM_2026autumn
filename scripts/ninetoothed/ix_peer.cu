@@ -208,6 +208,19 @@ int exchange(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint16_t
     return static_cast<int>(cudaGetLastError());
 }
 
+#ifdef IX_PEER_VERTICAL
+#include "ix_vertical.h"
+struct ColumnVote {
+    __device__ __forceinline__ bool operator()(bool same) const {
+#ifdef IX_PEER_VOTE
+        return repeated_tile(same);
+#else
+        return same;
+#endif
+    }
+};
+#endif
+
 #ifdef IX_PEER_COLUMNS
 // Reversible column runs. Each lane compares raw BF16 bits, including signed
 // zero and NaN payloads, and sends either one repeated value or every value.
@@ -228,7 +241,13 @@ __global__ void columns(Mailboxes peers, int rank, const std::uint16_t *src, uns
                         std::uint16_t *output) {
     constexpr int width = phase == Phase::Full ? 2048 : 256;
     constexpr int stride = phase == Phase::Gather ? width : 2048;
+#ifdef IX_PEER_VERTICAL
+    static_assert(phase != Phase::Full && width == 256);
+    constexpr int offset = phase == Phase::Gather ? vertical::region : 0;
+    static_assert(2 * vertical::region <= capacity);
+#else
     constexpr int offset = phase == Phase::Gather ? 4096 : 0;
+#endif
     constexpr int threads = column_workers<phase>;
     constexpr int height = phase == Phase::Full ? 16 : ColumnTile<Stripes, threads, false>::height;
     const int other = rank ^ (static_cast<int>(blockIdx.x) / Stripes);
@@ -236,14 +255,27 @@ __global__ void columns(Mailboxes peers, int rank, const std::uint16_t *src, uns
     auto &local = peers.buffer[rank][seq & 1u];
     auto &peer = peers.buffer[other][seq & 1u];
     const auto *input = src + (phase == Phase::Scatter ? other * width : 0);
+#ifndef IX_PEER_VERTICAL
     constexpr unsigned int run = 0x80000000u;
     const auto tag = (seq % 32767u + 1u) << 16;
+#endif
     for (int item = first; item < (16 / height) * width; item += Stripes * threads) {
         const int row = item / width * height;
         const int col = item % width;
         const int entry = row * width + col;
         const int start = row * stride + col;
         std::uint16_t values[height];
+#ifdef IX_PEER_VERTICAL
+#pragma unroll
+        for (int i = 0; i < height; ++i) values[i] = input[start + i * stride];
+        if (other != rank) {
+            vertical::Packet<height, IX_PEER_VERTICAL == 2> packet;
+            packet.pack(values);
+            packet.send(&peer.words[rank][offset + item], ColumnVote{});
+            packet.recv(&local.words[other][offset + item]);
+            packet.unpack(values);
+        }
+#else
         bool same = true;
 #pragma unroll
         for (int i = 0; i < height; ++i) {
@@ -271,6 +303,7 @@ __global__ void columns(Mailboxes peers, int rank, const std::uint16_t *src, uns
                                          : static_cast<std::uint16_t>(read_tagged(recv + i * width, tag));
             }
         }
+#endif
 #pragma unroll
         for (int i = 0; i < height; ++i) {
             if constexpr (phase == Phase::Gather) {
