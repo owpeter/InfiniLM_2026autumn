@@ -180,7 +180,6 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
     ASSERT(hidden_states->ndim() == 3);
 
     auto shape = hidden_states->shape();
-    auto hidden_states_reshaped = hidden_states->view({shape[0] * shape[1], shape[2]});
 
 #ifdef INFINILM_NT_BIV150
     // Bypass the generic EP dispatcher only for its standard TP8, EP-disabled
@@ -214,6 +213,43 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
             const auto alloc = [&](size_t cols, DataType dtype = DataType::kBFloat16) {
                 return Tensor::empty(runtime, {count, cols}, dtype);
             };
+            const int mode = ix::enabled(ix::VectorTopK) ? 2 : ix::enabled(ix::KeyedTopK) ? 1 : 0;
+#if defined(INFINILM_NT_IX_DECODE_STORAGE) && defined(INFINILM_NT_IX_PEER_NORM) && defined(INFINILM_NT_IX_SMALL)
+            // Use the very same NineToothed projections and rounding points.
+            // Weight packing and the live workspace prove a dense BF16 TP8 row.
+            // Keep the output separate from every temporary and the residual.
+            if (direct && count == 1 && adjacent && adjacent->comm == local_comm_
+                && ix::DecodeWorkspace::row_experts(&runtime, count) && ix_has_shared(1)
+                && dense(packed_router_weight_, {672, 2048})) {
+                using Row = ix::RowExpertLayout<ix::scratch_width>;
+                auto area = ix::DecodeWorkspace::get(runtime, count, ix::Temporary::RowExperts,
+                                                     {Row::bytes / 4}, DataType::kInt32);
+                auto *base = area->data();
+                auto stream = runtime.stream();
+                int status = ix_dense(stream, 1, 672, 2048, hidden_states->data(),
+                                      packed_router_weight_->data(), base + Row::projection);
+                if (status < 0) throw std::runtime_error("TP8 compact router projection failed");
+                if (!status) {
+                    IX_PHASE_MARK("router_projection");
+                    auto result = Tensor::empty(runtime, shape, DataType::kBFloat16);
+                    status = ix_route(stream, 1, base + Row::projection, base + Row::ids,
+                                      base + Row::act, base + Row::logit, base + Row::scores, mode);
+                    if (status) throw std::runtime_error("TP8 compact routing failed");
+                    IX_PHASE_MARK("topk");
+                    status = ix_project_shared(stream, 1, hidden_states->data(), weights.packed_w13->data(),
+                                               weights.packed_w2->data(), base + Row::ids, base + Row::scores,
+                                               base + Row::act, down.weight()->data(), base + Row::logit,
+                                               base + Row::scratch, result->data(), 0);
+                    if (status) throw std::runtime_error("TP8 compact experts failed");
+                    INFINILM_TRACE_OP(NineToothedLocalExperts, result);
+                    IX_PHASE_MARK("expert");
+                    adjacent->reduce(runtime, result);
+                    return result;
+                }
+                // Missing AOT row shape. No launch has occurred; use the general path.
+            }
+#endif
+            auto hidden_states_reshaped = hidden_states->view({shape[0] * shape[1], shape[2]});
             auto projection = layers::linear::dense_projection(
                 runtime, hidden_states_reshaped, packed_router_weight_, std::nullopt);
             IX_PHASE_MARK("router_projection");
@@ -229,7 +265,6 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
             auto logit = alloc(1);
 #endif
             auto mixed = alloc(2048);
-            const int mode = ix::enabled(ix::VectorTopK) ? 2 : ix::enabled(ix::KeyedTopK) ? 1 : 0;
             auto stream = runtime.stream();
             const int routing = ix_route(stream, count, projection->data(), ids->data(),
                                          act->data(), logit->data(), scores->data(), mode);
@@ -342,6 +377,7 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
     }
 #endif
 
+    auto hidden_states_reshaped = hidden_states->view({shape[0] * shape[1], shape[2]});
     infinilm::runtime::Tensor routing_weights, selected_experts, intermediate, ops_input;
 #ifdef INFINILM_NT_EXPERTS
     const auto tokens = shape[0] * shape[1];

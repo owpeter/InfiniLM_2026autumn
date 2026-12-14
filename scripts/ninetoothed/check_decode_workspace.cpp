@@ -47,6 +47,22 @@ void exercise(int rank) {
             assert(Work::active(&r, n));
             assert(!Work::active(&other, n));
             assert(!Work::active(&r, n + 1));
+            assert(!Work::row_experts(&r, n));
+            {
+                Work compact(&r, n, true);
+                assert(Work::row_experts(&r, n) == (n == 1));
+                assert(!Work::row_experts(&other, n));
+                if (n == 1) {
+                    using Row = infinilm::ix::RowExpertLayout<2402>;
+                    static_assert(Row::bytes == 50600 && Row::scratch == 2560);
+                    for (int j = 0; j < 48; ++j) {
+                        auto a = Work::get(r, n, Temporary::RowExperts, {1, Row::bytes / 4}, 4);
+                        assert(a);
+                    }
+                    assert(compact.hits() == 47);
+                }
+            }
+            assert(!Work::row_experts(&r, n));
             const int begin = r.calls;
             for (int layer = 0; layer < 48; ++layer) {
                 auto ids = take(Temporary::Ids);
@@ -93,6 +109,7 @@ int main() {
         using infinilm::ix::use_workspace;
         assert(!use_workspace(n, nullptr) && !use_workspace(n, "off"));
         assert(use_workspace(n, "single") == (n == 1));
+        assert(use_workspace(n, "row") == (n == 1));
         assert(use_workspace(n, "batch") == (n == 16));
         assert(use_workspace(n, "both") == (n == 1 || n == 16));
     }

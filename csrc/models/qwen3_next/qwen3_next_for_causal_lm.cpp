@@ -123,13 +123,15 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
 #ifdef INFINILM_NT_IX_DECODE_STORAGE
     auto &storage_runtime = forward_context.require_runtime();
     const std::size_t decode_rows = offset_count > 1 ? offset_count - 1 : 0;
-    const bool use_storage = ix::use_workspace(decode_rows, std::getenv("INFINILM_IX_DECODE_STORAGE"))
+    const auto *storage_mode = std::getenv("INFINILM_IX_DECODE_STORAGE");
+    const bool use_storage = ix::use_workspace(decode_rows, storage_mode)
                              && input.input_ids && *input.input_ids && (*input.input_ids)->numel() == decode_rows
                              && input.block_tables && !input.sample_all_positions && !input.target_hidden_states
                              && storage_runtime.device().type() == runtime::Device::Type::kIluvatar
                              && !storage_runtime.isGraphRecording()
                              && storage_runtime.graphCaptureState() == execution::graph::GraphManager::CaptureState::kInactive;
-    ix::DecodeWorkspace workspace(use_storage ? &storage_runtime : nullptr, decode_rows);
+    ix::DecodeWorkspace workspace(use_storage ? &storage_runtime : nullptr, decode_rows,
+                                  use_storage && !std::strcmp(storage_mode, "row"));
 #endif
     auto hidden_states = model_->forward(input, forward_context);
 #ifdef INFINILM_NT_IX_DECODE_STORAGE
