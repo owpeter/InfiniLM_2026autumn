@@ -35,8 +35,8 @@
 #include <vector>
 
 #ifdef INFINILM_NT_IX_STEP_TRIAL
-#if !defined(INFINILM_NT_IX_STEP) || !defined(INFINILM_NT_IX_STREAM) || !defined(INFINILM_NT_IX_SHARED_HEADS)
-#error The step comparison requires all three checked DeltaNet paths
+#if !defined(INFINILM_NT_IX_STEP) || !defined(INFINILM_NT_IX_STREAM)
+#error The step comparison requires the normal and fused DeltaNet paths
 #endif
 #include <atomic>
 namespace {
@@ -51,6 +51,10 @@ std::atomic<int> trial_arm{-1};
 
 extern "C" __attribute__((visibility("default"))) int ix_step_trial(int next, std::uint64_t *out) {
     if (!out || next < -1 || next > 2) return -2;
+#ifndef INFINILM_NT_IX_SHARED_HEADS
+    // A two-path build never links or dispatches the shared-statistics kernel.
+    if (next == 1) return -2;
+#endif
     for (unsigned i = 0; i < usage.size(); ++i) {
         out[3*i] = usage[i].normal.exchange(0);
         out[3*i+1] = usage[i].heads.exchange(0);
