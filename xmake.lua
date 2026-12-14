@@ -208,6 +208,9 @@ target("_infinilm")
                 end
                 if os.getenv("INFINILM_NT_IX_CODEC") == "1" and os.getenv("INFINILM_NT_IX_PEER") == "1" then
                     add_defines("INFINILM_NT_IX_CODEC")
+                    if os.getenv("INFINILM_NT_IX_BAND_PROMPT") == "1" then
+                        add_defines("INFINILM_NT_IX_BAND_PROMPT")
+                    end
                 end
             end
             if os.getenv("INFINILM_NT_IX_HEADS") == "1" then

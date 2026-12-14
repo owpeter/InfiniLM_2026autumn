@@ -177,6 +177,23 @@ PeerPlan peerPlan(const char *key) {
     return {s[0] - '0', s[2] - '0'};
 }
 
+#ifdef INFINILM_NT_IX_BAND_PROMPT
+// A missing plan keeps feature-major IXCCL and skips the metadata exchange.
+// Each installed plan is measured with the same linked bulk kernels.
+PeerPlan bandPlan(std::size_t rows) {
+    if (rows < 512 || rows >= 4096 || rows % 16) return {};
+    static const auto plans = [] {
+        std::array<PeerPlan, 4096 / 16> table{};
+        for (std::size_t i = 512 / 16; i < table.size(); ++i) {
+            const auto key = "INFINILM_IX_BANDS" + std::to_string(i * 16);
+            table[i] = peerPlan(key.c_str());
+        }
+        return table;
+    }();
+    return plans[rows / 16];
+}
+#endif
+
 // Wider schedules require a separate 65536-pitch NineToothed table.
 // The first 128 rows retain the original 32768-pitch kernels.
 #ifdef INFINILM_NT_IX_PANEL256
@@ -313,15 +330,24 @@ bool submitScores(Runtime &runtime, Tensor output, const Tensor &input, infinicc
 
 bool submitPeers(Runtime &runtime, Tensor output, const Tensor &input, infinicclComm_t communicator) {
     const auto count = input->numel();
-    if (count < 2048 || count > maxPeerRows * 2048 || count % 2048 != 0 || input->ndim() < 2
+    const auto rows = count / 2048;
+#ifdef INFINILM_NT_IX_BAND_PROMPT
+    const bool band = rows > maxPeerRows && PromptCodecScope::useBands(rows);
+#else
+    constexpr bool band = false;
+#endif
+    if (count < 2048 || (!band && rows > maxPeerRows) || count % 2048 != 0 || input->ndim() < 2
         || input->size(input->ndim() - 1) != 2048 || runtime.isGraphRecording()
         || runtime.graphCaptureState() != infinilm::execution::graph::GraphManager::CaptureState::kInactive)
         return false;
     auto &ctx = peerState();
     std::shared_lock<std::shared_mutex> lock(ctx.mutex);
     if (!ctx.context) return false;
-    const auto rows = count / 2048;
-    const auto plan = rows == 1 ? ctx.single : rows == 16 ? ctx.batch : ctx.partial[rows];
+    const auto plan =
+#ifdef INFINILM_NT_IX_BAND_PROMPT
+        band ? bandPlan(rows) :
+#endif
+        rows == 1 ? ctx.single : rows == 16 ? ctx.batch : ctx.partial[rows];
     if (plan.variant < 0) return false;
     const auto found = std::find(ctx.comm.begin(), ctx.comm.end(), communicator);
     if (found == ctx.comm.end()) return false;
@@ -334,6 +360,16 @@ bool submitPeers(Runtime &runtime, Tensor output, const Tensor &input, infiniccl
                       std::_Exit(86); // Like native CCL, never retry a partially submitted operation.
                   return infinicclSuccess;
               });
+#ifdef INFINILM_NT_IX_BAND_PROMPT
+    if (band) {
+        static std::once_flag reported_band;
+        std::call_once(reported_band, [=] {
+            std::fprintf(stderr, "[ix-band] active %zu rows, %dx%d\n",
+                         static_cast<std::size_t>(rows), plan.variant, plan.stripes);
+        });
+        return true;
+    }
+#endif
     if (rows > 16) {
         static std::once_flag reported[2];
         std::call_once(reported[rows > 128], [=] {
@@ -578,7 +614,12 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
 #ifdef INFINILM_NT_IX_CODEC
         // Medium TP8 prompts can opt in for the current forward only.
         const bool medium = PromptCodecScope::candidate(rows);
-        auto metadata = (rows >= 4096 || medium) && useCompressed(communicator)
+#ifdef INFINILM_NT_IX_BAND_PROMPT
+        const bool measure = PromptCodecScope::probeBands(rows) && bandPlan(rows).variant >= 0;
+#else
+        constexpr bool measure = false;
+#endif
+        auto metadata = (rows >= 4096 || medium || measure) && useCompressed(communicator)
                             ? Tensor::empty(runtime, {count / 512}, infinilm::runtime::DataType::kInt32)
                             : Tensor{};
         auto *flags = metadata ? metadata->data() : nullptr;
@@ -591,6 +632,17 @@ void allreduce_(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor o
                 int status = ix_compressed_sum(stream, count, src, dst, tmp, flags,
                                                reducePayload, &ctx, &sent);
                 if (status < 0) std::_Exit(86);
+#ifdef INFINILM_NT_IX_BAND_PROMPT
+                if (measure) {
+                    PromptCodecScope::observeBands(rows, sent, count);
+                    static std::once_flag reported_measure[2];
+                    const bool use = PromptCodecScope::useBands(rows);
+                    std::call_once(reported_measure[use], [=] {
+                        std::fprintf(stderr, "[ix-band] %s %llu/%llu BF16 elements\n", use ? "select" : "skip",
+                                     static_cast<unsigned long long>(sent), static_cast<unsigned long long>(count));
+                    });
+                }
+#endif
                 if (medium) {
                     PromptCodecScope::observe(rows, sent, count);
                     static std::once_flag reported_medium;
