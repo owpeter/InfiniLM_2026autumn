@@ -69,7 +69,7 @@ if [[ $phase == experts || $phase == all ]]; then
         --output-dir "$out/experts" --direct-compiler "$nt/src" --biv150-profile
 fi
 if [[ $phase == aot || $phase == all ]]; then
-    python -Bu "$here/build_aot.py" "$ops" "$out" --jobs "$JOBS" "${bulk[@]}"
+    python -Bu "$here/build_aot.py" "$ops" "$out" --nt "$nt" --jobs "$JOBS" "${bulk[@]}"
     python -B "$here/record.py" "$out"
 fi
 if [[ $phase == prompt || $phase == all ]]; then

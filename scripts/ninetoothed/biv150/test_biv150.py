@@ -24,6 +24,15 @@ class TestBIProfile(unittest.TestCase):
         self.assertEqual(extended["sum8_512_2"]["strides"][0][0], 32768)
         self.assertEqual(extended["bulk8_512_2"]["strides"][0][0], 1048576)
 
+    def test_pinned_prompt_jobs(self):
+        pinned = {op for kinds, *_ in build_aot.PROMPT_PINS for op in kinds}
+        kernels, _, _, prompt = build_aot.schedule(False)
+        jobs = [name for name, cfg in kernels.items() if cfg["op"] in pinned]
+        self.assertEqual(set(jobs), {name for name in prompt if name.startswith("ix5_")})
+        self.assertEqual(len(jobs), 6)
+        for name in jobs:
+            self.assertEqual("src/ninetoothed/ops/" + kernels[name]["source"], build_aot.PROMPT_SOURCE)
+
     def test_driver_hashes(self):
         for name, expected in run_pair.PINNED.items():
             if name == "config.json":

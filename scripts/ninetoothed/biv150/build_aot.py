@@ -8,6 +8,7 @@ import ast
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import shutil
 from string import Template
 import subprocess
 import sys
+import tarfile
 
 HERE = Path(__file__).resolve().parent
 LM = HERE.parents[2]
@@ -29,6 +31,37 @@ GROUP_STRIDES = {
     "down": [[64, 1], [131072, 64, 1], [1], [1], [1024, 1]],
     "sum": [[1024, 1], [10, 1], [10, 1], [2048, 1]],
 }
+
+
+# The six measured prompt projections predate the generalized masks and
+# indexed load rewrites. Only those AOT jobs use these exact ancestor trees.
+PROMPT_SOURCE = "src/ninetoothed/ops/moe_fused_dense/ix_prompt.py"
+PROMPT_PINS = (
+    (("pgate", "pdown"), "fd058460ad769ae5c78fa40aa427004604ebf1ea",
+     "9789cc9bb1577ad47b9370ce727226d396ccfa549f4a55a778f652103efe9a2a",
+     "acbd46106279263c816403185cc79151caa2bdde"),
+    (("pactive",), "b4b085df7960e334a2db6dbcabd0a100eeac9619",
+     "8793735dc3486c04add9638d2789eced77fa4cd7e086cde63c50e54beedfaab1",
+     "19bf21b25b713b5bd4402836e6dde639bb078dfe"),
+)
+
+
+def prompt_sources(ops, nt, out):
+    """Materialize local Git objects without changing either working tree."""
+    sources = {}
+    for kinds, op_rev, expected, nt_rev in PROMPT_PINS:
+        root = out / "prompt-sources" / op_rev
+        for repo, rev, path in ((ops, op_rev, PROMPT_SOURCE), (nt, nt_rev, "src/ninetoothed")):
+            git = ["git", "--no-replace-objects", "-C", str(repo)]
+            if subprocess.call([*git, "merge-base", "--is-ancestor", rev, "HEAD"]):
+                raise ValueError(f"{repo} requires the full branch history including {rev}")
+            data = subprocess.check_output([*git, "archive", "--format=tar", rev, "--", path])
+            with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+                archive.extractall(root if rev == op_rev else root / "compiler", filter="data")
+        if digest(root / PROMPT_SOURCE) != expected:
+            raise ValueError(f"unexpected prompt operator at {op_rev}")
+        sources.update(dict.fromkeys(kinds, root))
+    return sources
 
 
 def digest(path):
@@ -164,6 +197,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("ops", type=Path, help="matching InfiniOps checkout")
     p.add_argument("out", type=Path, help="isolated build directory")
+    p.add_argument("--nt", type=Path, help="full NineToothed checkout")
     p.add_argument("--bulk", action="store_true")
     p.add_argument("--lower-only", action="store_true")
     p.add_argument("--jobs", type=int, default=2)
@@ -181,19 +215,34 @@ def main():
     for group in sorted(set(targets.values())):
         (args.out / group).mkdir(parents=True)
 
+    if not args.nt:
+        p.error("--nt must point at the full NineToothed checkout")
+    pinned = prompt_sources(args.ops, args.nt, args.out)
+
     def child(name):
-        cmd = [sys.executable, "-B", __file__, str(args.ops), str(args.out), "--one", name]
+        root = pinned.get(kernels[name]["op"])
+        env = os.environ.copy()
+        if root:
+            env["PYTHONPATH"] = os.pathsep.join([str(root / "compiler/src"), env.get("PYTHONPATH", "")])
+            env["NINETOOTHED_CACHE_DIR"] = str(root / "nt-cache")
+            env["TRITON_CACHE_DIR"] = str(root / "triton-cache")
+        cmd = [sys.executable, "-B", __file__, str(root or args.ops), str(args.out), "--one", name]
+        if args.lower_only:
+            cmd.append("--lower-only")
         if args.bulk:
             cmd.append("--bulk")
         log = args.out / targets[name] / (name + ".log")
         with log.open("x") as file:
-            if subprocess.run(cmd, stdout=file, stderr=subprocess.STDOUT).returncode:
+            if subprocess.run(cmd, env=env, stdout=file, stderr=subprocess.STDOUT).returncode:
                 raise RuntimeError(f"failed compiling {name}, see {log}")
         print(name, flush=True)
 
     if args.lower_only:
         for name, group in targets.items():
-            generate(ops, args.out / group / name, name, kernels[name], True)
+            if kernels[name]["op"] in pinned:
+                child(name)
+            else:
+                generate(ops, args.out / group / name, name, kernels[name], True)
     else:
         with ThreadPoolExecutor(args.jobs) as workers:
             list(workers.map(child, targets))
