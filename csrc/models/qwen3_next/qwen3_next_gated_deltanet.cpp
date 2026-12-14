@@ -449,7 +449,7 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
                                                              {Row::bytes / 2}, DataType::kBFloat16);
                         auto gated = ix::DecodeWorkspace::get(runtime, 1, ix::Temporary::Gated,
                                                               {1, 1, 512}, DataType::kBFloat16);
-                        auto *base = static_cast<unsigned char *>(area->data());
+                        auto *base = area->data();
                         auto rc = ix_stream(runtime.stream(), state->size(0), hidden_states->data(),
                             packed_decode_weight_->data(), weight->data(), state->data(), first->data(), last->data(),
                             a_log->data(), bias->data(), base + Row::g, base + Row::beta, base);
