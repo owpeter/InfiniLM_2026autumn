@@ -36,7 +36,13 @@ constexpr int lanes = 128;
 #ifdef IX_PEER_VOCAB
 constexpr int vocab = 18992;
 #endif
+#ifdef IX_PEER_ROW_THREADS
+#include "ix_row_epoch.h"
+#endif
 struct alignas(128) Stage {
+#ifdef IX_PEER_ROW_EPOCH
+    volatile unsigned row_slots[ranks][row_epoch::words];
+#endif
 #ifdef IX_PEER_GROUPS
     ix_groups::Frame groups;
 #endif
@@ -66,6 +72,9 @@ struct Mailboxes {
 
 struct alignas(64) Rank {
     unsigned int sequence = 0;
+#ifdef IX_PEER_ROW_THREADS
+    unsigned int rows = 0;
+#endif
 };
 
 struct Group {
@@ -506,6 +515,71 @@ int transfer_row(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint
 }
 #endif
 
+#ifdef IX_PEER_ROW_THREADS
+// Publish the full stripe before polling. Both sides of an XOR link
+// agree on every owner, and no block waits for a different link.
+template<int Stripes>
+__global__ void burst_row(Mailboxes boxes, int rank, const std::uint16_t *src,
+                          unsigned epoch, unsigned row) {
+    constexpr int pitch = row_epoch::pitch;
+    constexpr int threads = IX_PEER_ROW_THREADS;
+    constexpr int step = threads * Stripes;
+    static_assert(pitch % step == 0);
+    const int other = rank ^ (static_cast<int>(blockIdx.x) / Stripes);
+    const int first = (static_cast<int>(blockIdx.x) % Stripes) * threads + static_cast<int>(threadIdx.x);
+    auto *data = boxes.buffer[rank][epoch & 1u].data[other];
+    if (other == rank) {
+#pragma unroll
+        for (int i = first; i < pitch; i += step) {
+            data[2 * i] = src[2 * i];
+            data[2 * i + 1] = src[2 * i + 1];
+        }
+        return;
+    }
+#ifdef IX_PEER_ROW_EPOCH
+    // This channel is disjoint from the variable-size exchanges. Counts
+    // of sum and sum-norm rows both advance the same row counter.
+    auto *send = boxes.buffer[other][row & 1u].row_slots[rank];
+    auto *recv = boxes.buffer[rank][row & 1u].row_slots[other];
+    const unsigned expected = row_epoch::phase(row);
+#else
+    auto *send = boxes.buffer[other][epoch & 1u].words[rank];
+    auto *recv = boxes.buffer[rank][epoch & 1u].words[other];
+#endif
+#pragma unroll
+    for (int i = first; i < pitch; i += step) {
+        const unsigned bits = static_cast<unsigned>(src[2 * i]) | (static_cast<unsigned>(src[2 * i + 1]) << 16);
+#ifdef IX_PEER_ROW_EPOCH
+        row_epoch::post(send + i, expected, bits);
+#else
+        pair_bits::put(send + i, pitch, bits);
+#endif
+    }
+#pragma unroll
+    for (int i = first; i < pitch; i += step) {
+#ifdef IX_PEER_ROW_EPOCH
+        const unsigned bits = row_epoch::poll(recv + i, expected);
+#else
+        const unsigned bits = pair_bits::get(recv + i, pitch);
+#endif
+        data[2 * i] = static_cast<std::uint16_t>(bits);
+        data[2 * i + 1] = static_cast<std::uint16_t>(bits >> 16);
+    }
+}
+
+int send_row(Group *g, int rank, cudaStream_t s, const std::uint16_t *x, unsigned epoch, int stripes) {
+    const unsigned row = g->state[rank].rows++;
+    constexpr int t = IX_PEER_ROW_THREADS;
+    switch (stripes) {
+        case 1: burst_row<1><<<ranks, t, 0, s>>>(g->boxes, rank, x, epoch, row); break;
+        case 2: burst_row<2><<<ranks * 2, t, 0, s>>>(g->boxes, rank, x, epoch, row); break;
+        case 4: burst_row<4><<<ranks * 4, t, 0, s>>>(g->boxes, rank, x, epoch, row); break;
+        default: burst_row<8><<<ranks * 8, t, 0, s>>>(g->boxes, rank, x, epoch, row); break;
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+#endif
+
 template<Phase phase>
 int pair_transfer(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint16_t *x,
                   unsigned int epoch, int stripes, std::uint16_t *out) {
@@ -820,7 +894,11 @@ extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t co
 #endif
 #ifdef IX_PEER_PAIRS
     const int rc = count == 2048
+#ifdef IX_PEER_ROW_THREADS
+        ? send_row(g, rank, s, x, epoch, stripes)
+#else
         ? pair_transfer<Phase::Full>(g->boxes, rank, s, x, epoch, stripes, nullptr)
+#endif
         : exchange<Phase::Full>(g->boxes, rank, s, x, static_cast<int>(count), epoch, stripes, nullptr);
 #else
     int rc = exchange<Phase::Full>(g->boxes, rank, s, x, static_cast<int>(count), epoch, stripes, nullptr);
@@ -844,7 +922,9 @@ extern "C" int ix_peer_sum_norm(void *group, int rank, void *stream, void *row, 
     const auto epoch = ++counter;
     auto s = static_cast<cudaStream_t>(stream);
     const auto *x = static_cast<const std::uint16_t *>(row);
-#ifdef IX_PEER_PAIRS
+#ifdef IX_PEER_ROW_THREADS
+    const int rc = send_row(g, rank, s, x, epoch, stripes);
+#elif defined(IX_PEER_PAIRS)
     const int rc = pair_transfer<Phase::Full>(g->boxes, rank, s, x, epoch, stripes, nullptr);
 #else
     const int rc = exchange<Phase::Full>(g->boxes, rank, s, x, 2048, epoch, stripes, nullptr);
