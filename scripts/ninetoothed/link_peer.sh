@@ -68,6 +68,18 @@ case "${IX_PEER_TRANSPORT:-volatile}" in
         if [[ "$IX_PEER_TRANSPORT" == full-raw* ]]; then flags+=(-DIX_PEER_FULL_RAW); fi
         if [[ "$IX_PEER_TRANSPORT" == full-vote* ]]; then flags+=(-DIX_PEER_VOTE); fi
         ;;
+    # These routes share the same mailbox lifetime and AOT reduction tree.
+    # Small scatter/gather keeps the vertical row pairs, while bulk calls
+    # and one-row calls use their own independent transport if selected.
+    vertical-firstvote-row64|bands16vote-vertical|bands16vote-vertical-row64)
+        flags=(-DIX_PEER_TRAP -DIX_PEER_SCATTER -DIX_PEER_COLUMNS -DIX_PEER_WARP_RUNS
+               -DIX_PEER_PAIRS -DIX_PEER_PROMPT_BURST=4 -DIX_PEER_VERTICAL=2 -DIX_PEER_VOTE)
+        if [[ "$IX_PEER_TRANSPORT" == bands* ]]; then
+            [[ -n ${IX_PEER_BULK_DIR:-} ]]
+            flags+=(-DIX_PEER_BANDS=16)
+        fi
+        if [[ "$IX_PEER_TRANSPORT" == *-row64 ]]; then flags+=(-DIX_PEER_ROW_THREADS=64); fi
+        ;;
     bands4|bands8|bands16|bands4vote|bands8vote|bands16vote)
         [[ -n ${IX_PEER_BULK_DIR:-} ]]
         height=${IX_PEER_TRANSPORT#bands}
@@ -202,6 +214,12 @@ elif [[ ${IX_PEER_TRANSPORT:-} == row-* ]]; then
     sha256sum "$here/ix_prompt_pairs.h" "$here/ix_row_epoch.h" >> built.sha256
 elif [[ ${IX_PEER_TRANSPORT:-} == prompt-pairs* ]]; then
     sha256sum "$here/ix_prompt_pairs.h" >> built.sha256
+fi
+if [[ ${IX_PEER_TRANSPORT:-} == bands16vote-vertical* ]]; then
+    sha256sum "$here/ix_vertical.h" >> built.sha256
+fi
+if [[ ${IX_PEER_TRANSPORT:-} == *-row64 ]]; then
+    sha256sum "$here/ix_row_epoch.h" >> built.sha256
 fi
 if [[ -n ${IX_PEER_NORM_DIR:-} ]]; then
     grep -E ' T ix_peer_sum_norm$' symbols.txt
