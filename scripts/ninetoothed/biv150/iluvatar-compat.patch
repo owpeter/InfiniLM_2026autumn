@@ -1,0 +1,48 @@
+diff --git a/csrc/layers/moe/runner/cuda_fused_moe_runner.cpp b/csrc/layers/moe/runner/cuda_fused_moe_runner.cpp
+index cd10b582e2faf7592cf7b301d067be131e71942d..df5822f4a75af7fd77fccae4722abb9cd85d4e52 100644
+--- a/csrc/layers/moe/runner/cuda_fused_moe_runner.cpp
++++ b/csrc/layers/moe/runner/cuda_fused_moe_runner.cpp
+@@ -245,6 +245,13 @@ CudaFusedMoeRunnerOutput CudaFusedMoeRunner::run_fused_core(infinilm::runtime::R
+         bias1,
+         bias2);
+     INFINILM_TRACE_OP(MoeFusedDense, workspace.fused_moe_output);
++    // A long prefill produces a large transient result per layer. Transfer the
++    // reference to the caller so the next layer can reuse this pool block.
++    if (runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
++        && !runtime.isGraphRecording() && workspace.fused_moe_output_tokens_capacity > 4096) {
++        workspace.fused_moe_output_tokens_capacity = 0;
++        return CudaFusedMoeRunnerOutput{std::move(workspace.fused_moe_output)};
++    }
+     return CudaFusedMoeRunnerOutput{
+         workspace.fused_moe_output,
+     };
+diff --git a/csrc/models/qwen3_next/qwen3_next_for_causal_lm.cpp b/csrc/models/qwen3_next/qwen3_next_for_causal_lm.cpp
+index 884d7e2fc2365dafa04967e5f5a8fd7f00315828..bdcb4f366a5af8a8a5cbf9fb05d6a0cc496f4927 100644
+--- a/csrc/models/qwen3_next/qwen3_next_for_causal_lm.cpp
++++ b/csrc/models/qwen3_next/qwen3_next_for_causal_lm.cpp
+@@ -63,6 +63,25 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward(
+     const infinilm::InfinilmModel::Input &input,
+     global_state::ForwardContext &forward_context) const {
+     auto hidden_states = model_->forward(input, forward_context);
++    // The sampling path accepts one logits row per request. A rectangular
++    // paged prefill needs only its last rows, while verification and MTP
++    // can still request all positions. Keep the full path for ragged input.
++    auto &runtime = forward_context.require_runtime();
++    if (runtime.device().type() == infinilm::runtime::Device::Type::kIluvatar
++        && !input.sample_all_positions && input.block_tables && input.input_offsets
++        && !input.target_hidden_states && !runtime.isGraphRecording()
++        && hidden_states->ndim() == 3 && hidden_states->is_contiguous()) {
++        const auto tokens = hidden_states->size(0) * hidden_states->size(1);
++        const auto width = hidden_states->size(2);
++        const auto rows = input.input_offsets.value()->numel();
++        const auto length = forward_context.attn_metadata.max_query_length;
++        if (tokens > 4096 && rows > 1 && length > 1
++            && tokens % (rows - 1) == 0 && tokens / (rows - 1) == length) {
++            auto last = hidden_states->view({rows - 1, length, width})
++                            ->narrow({{1, length - 1, 1}});
++            hidden_states = last->contiguous(runtime)->view({1, rows - 1, width});
++        }
++    }
+     auto logits = lm_head_->forward(*forward_context.runtime, hidden_states);
+     return {logits};
+ }
