@@ -68,6 +68,13 @@ case "${IX_PEER_TRANSPORT:-volatile}" in
         if [[ "$IX_PEER_TRANSPORT" == full-raw* ]]; then flags+=(-DIX_PEER_FULL_RAW); fi
         if [[ "$IX_PEER_TRANSPORT" == full-vote* ]]; then flags+=(-DIX_PEER_VOTE); fi
         ;;
+    bands4|bands8|bands16|bands4vote|bands8vote|bands16vote)
+        [[ -n ${IX_PEER_BULK_DIR:-} ]]
+        height=${IX_PEER_TRANSPORT#bands}
+        flags=(-DIX_PEER_TRAP -DIX_PEER_SCATTER -DIX_PEER_COLUMNS -DIX_PEER_WARP_RUNS
+               -DIX_PEER_PAIRS -DIX_PEER_PROMPT_BURST=4 "-DIX_PEER_BANDS=${height%vote}")
+        if [[ "$IX_PEER_TRANSPORT" == *vote ]]; then flags+=(-DIX_PEER_VOTE); fi
+        ;;
     vertical-mask|vertical-maskvote|vertical-first|vertical-firstvote)
         flags=(-DIX_PEER_TRAP -DIX_PEER_SCATTER -DIX_PEER_COLUMNS -DIX_PEER_WARP_RUNS
                -DIX_PEER_PAIRS -DIX_PEER_PROMPT_BURST=4)
@@ -121,7 +128,7 @@ if [[ -n ${IX_PEER_PANEL_DIR:-} ]]; then
         xargs -0 -r -P4 -n1 g++ -std=c++17 -O3 -fPIC -I"$sdk/include" -c
 fi
 if [[ -n ${IX_PEER_BULK_DIR:-} ]]; then
-    [[ ${IX_PEER_TRANSPORT:-} == prompt-pairs* && -z ${IX_PEER_PANEL_DIR:-} ]]
+    [[ ( ${IX_PEER_TRANSPORT:-} == prompt-pairs* || ${IX_PEER_TRANSPORT:-} == bands* ) && -z ${IX_PEER_PANEL_DIR:-} ]]
     bulk=$(realpath "$IX_PEER_BULK_DIR")
     flags+=(-DIX_PEER_BULK)
     find "$bulk" -mindepth 2 -maxdepth 2 -name '*.cpp' ! -name '*.tmp.cpp' -path '*/bulk8_*/*' -print0 | \
@@ -170,6 +177,8 @@ test "$(grep -Ec ' T launch_sum8_[0-9]+_[0-9]+$' symbols.txt)" = 6
 sha256sum "$aot/manifest.json" "$here/ix_peer.cu" "$here/ix_pair_bits.h" "$here/ix_column_tiles.h" "$inc/nt_ix_peer.h" transport.txt libinfinilm_nt_peer.so > built.sha256
 if [[ ${IX_PEER_TRANSPORT:-} == full-* ]]; then
     sha256sum "$here/ix_prompt_pairs.h" "$here/ix_full_pairs.h" >> built.sha256
+elif [[ ${IX_PEER_TRANSPORT:-} == bands* ]]; then
+    sha256sum "$here/ix_prompt_pairs.h" "$here/ix_bands.h" >> built.sha256
 elif [[ ${IX_PEER_TRANSPORT:-} == vertical-* ]]; then
     sha256sum "$here/ix_prompt_pairs.h" "$here/ix_vertical.h" >> built.sha256
 elif [[ ${IX_PEER_TRANSPORT:-} == row-* ]]; then

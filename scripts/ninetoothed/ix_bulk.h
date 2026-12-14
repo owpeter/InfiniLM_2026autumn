@@ -17,10 +17,19 @@ constexpr bool eligible(std::uint64_t count) {
     return count > 128 * width && count <= limit * width && count % width == 0;
 }
 
+#ifdef IX_PEER_BANDS
+constexpr unsigned slots = pitch + pitch / (2 * IX_PEER_BANDS);
+#else
+constexpr unsigned slots = pitch;
+#endif
+
 struct alignas(128) Frame {
+#ifdef IX_PEER_BANDS
+    std::uint16_t middle[pitch];
+#endif
     std::uint16_t parts[ranks][pitch];
     // Scatter and gather have disjoint regions, each large enough for
     // a second word for every pair if all payloads require escaping.
-    volatile std::uint32_t words[2][ranks][pitch];
+    volatile std::uint32_t words[2][ranks][slots];
 };
 } // namespace ix_bulk

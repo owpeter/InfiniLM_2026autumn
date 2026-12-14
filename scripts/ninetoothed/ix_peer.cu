@@ -685,6 +685,80 @@ int send_scores(Mailboxes boxes, int rank, cudaStream_t s, const std::uint16_t *
 #ifdef IX_PEER_BULK
 static_assert(ranks == ix_bulk::ranks && ix_bulk::elements == 2);
 
+#ifdef IX_PEER_BANDS
+#include "ix_bands.h"
+struct BandVote {
+    __device__ __forceinline__ bool operator()(bool same) const {
+#ifdef IX_PEER_VOTE
+        return repeated_tile(same);
+#else
+        return same;
+#endif
+    }
+};
+
+// Every publication, including an escaped first element, is independently
+// acknowledged by clearing its word. A receiver does not rely on visibility
+// of a neighboring stripe. The two phases have disjoint storage.
+template<bool Gather>
+__global__ void band_transfer(Mailboxes boxes, int rank, const std::uint16_t *src,
+                              int span, unsigned epoch, unsigned stripes, std::uint16_t *out) {
+    using Stripe = ix_bands::Stripe<IX_PEER_BANDS>;
+    constexpr int phase = Gather ? 1 : 0;
+    const int other = rank ^ static_cast<int>(blockIdx.x / stripes);
+    const int first = static_cast<int>((blockIdx.x % stripes) * blockDim.x + threadIdx.x);
+    const int step = static_cast<int>(stripes * blockDim.x);
+    auto &local = boxes.buffer[rank][epoch & 1u].bulk;
+    auto &peer = boxes.buffer[other][epoch & 1u].bulk;
+    const int read_step = Gather ? span : ranks * span;
+    const int write_step = Gather ? ranks * span : span;
+    const auto *input = Gather ? src : src + 2 * other * span;
+    auto *target = Gather ? out + 2 * other * span : local.parts[other];
+    if (other == rank) {
+        for (int i = first; i < span; i += step) {
+            Stripe stripe;
+            stripe.load(input, i, read_step);
+            stripe.store(target, i, write_step);
+        }
+        return;
+    }
+    auto *send = peer.words[phase][rank];
+    auto *recv = local.words[phase][other];
+    for (int i = first; i < span; i += step) {
+        Stripe stripe;
+        stripe.load(input, i, read_step);
+        stripe.push(send + i, span, BandVote{});
+    }
+    for (int i = first; i < span; i += step) {
+        Stripe stripe;
+        stripe.pull(recv + i, span);
+        stripe.store(target, i, write_step);
+    }
+}
+
+int band_panels(Mailboxes boxes, int rank, cudaStream_t stream, const std::uint16_t *x,
+                unsigned n, unsigned epoch, int variant, unsigned stripes, void *output) {
+    constexpr int h = IX_PEER_BANDS;
+    static_assert(ix_bands::peers == ranks && ix_bulk::pitch % (2 * h) == 0);
+    static_assert((2 * h + 1) * (ix_bulk::pitch / (2 * h)) <= ix_bulk::slots);
+    unsigned shard = n / ranks;
+    // n is a multiple of h full rows. Each slice ends on a warp boundary.
+    int span = static_cast<int>(shard / (2 * h));
+    auto &frame = boxes.buffer[rank][epoch & 1u].bulk;
+    band_transfer<false><<<ranks * stripes, ix_bulk::lanes, 0, stream>>>(
+        boxes, rank, x, span, epoch, stripes, nullptr);
+    auto status = cudaGetLastError();
+    if (status != cudaSuccess) return static_cast<int>(status);
+    std::uint64_t sizes[]{ranks, shard};
+    std::int64_t strides[]{ix_bulk::pitch, 1};
+    int rc = bulk_kernels[variant](stream, {frame.parts, sizes, strides}, {frame.middle, sizes + 1, strides + 1});
+    if (rc) return rc;
+    band_transfer<true><<<ranks * stripes, ix_bulk::lanes, 0, stream>>>(
+        boxes, rank, frame.middle, span, epoch, stripes, static_cast<std::uint16_t *>(output));
+    return static_cast<int>(cudaGetLastError());
+}
+#endif
+
 // ivcore11 has no system-scope membar. Every published pair is its own
 // completion word, including on the fully dense scatter and gather.
 // Issue the whole local stripe first to amortize peer round trips.
@@ -837,6 +911,10 @@ extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t co
         return group_panels(g->boxes, rank, s, x, static_cast<unsigned>(count), epoch, variant, stripes, dst);
 #endif
 #ifdef IX_PEER_BULK
+#ifdef IX_PEER_BANDS
+    if (ix_bulk::eligible(count) && count % (ix_bulk::width * IX_PEER_BANDS) == 0)
+        return band_panels(g->boxes, rank, s, x, static_cast<unsigned>(count), epoch, variant, stripes, dst);
+#endif
     if (ix_bulk::eligible(count))
         return bulk_panels(g->boxes, rank, s, x, static_cast<unsigned>(count), epoch, variant, stripes, dst);
 #endif
