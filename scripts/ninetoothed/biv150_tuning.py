@@ -243,7 +243,7 @@ def read_profiles(paths, available, experts=None):
     return schedules
 
 
-def emit_tuning(header, schedules, available, sources, split, *, packed32=False):
+def emit_tuning(header, schedules, available, sources, split, *, packed32=False, packed64=False):
     def emit(line):
         print(line, file=header)
 
@@ -393,6 +393,8 @@ def emit_tuning(header, schedules, available, sources, split, *, packed32=False)
             raise ValueError("incompatible rank-local reductions")
         vocab.append((int(tag), (18992 + width - 1) // width, start, finish))
 
+    if packed64 and not packed32:
+        raise ValueError("packed64 requires packed32")
     if packed32:
         # A second boundary lookup tile is necessary for both the convolution
         # and the scan. The other kernels have a dynamic request dimension.
@@ -403,6 +405,12 @@ def emit_tuning(header, schedules, available, sources, split, *, packed32=False)
                 raise ValueError(f"missing packed request kernel {name}")
             bind(name, name.split("_")[1])
         emit("#define INFINILM_IX_PACKED32_LINKED 1")
+    if packed64:
+        for name in ("ix5_drange64_16_2", "ix5_pconv64_2128_1"):
+            if name not in available:
+                raise ValueError(f"missing packed request kernel {name}")
+            bind(name, name.split("_")[1])
+        emit("#define INFINILM_IX_PACKED64_LINKED 1")
 
     emit("#define INFINILM_IX_TUNED_LINKED 1")
     for f, n in (("Norm", 5), ("Parts", 3), ("Combine", 2), ("Prepare", 6), ("Scan", 11),
@@ -441,6 +449,11 @@ def emit_tuning(header, schedules, available, sources, split, *, packed32=False)
                     else "launch_ix5_pconv32_2128_1, launch_ix5_pfinish_128_1")
             emit("    if (n >= 17 && n <= 32 && t >= 64 * n && t <= 256 * n && t <= 4096)"
                  f" return {{{pair}}};")
+        if packed64:
+            pair = ("launch_ix5_drange64_16_2, launch_ix5_drun_64_4" if function == "ragged_fn"
+                    else "launch_ix5_pconv64_2128_1, launch_ix5_pfinish_128_1")
+            emit("    if (n >= 33 && n <= 64 && t >= 64 * n && t <= 4096)"
+                 f" return {{{pair}}};")
         for lo, hi, a, b, first, second in table:
             emit(f"    if (n >= {lo} && n <= {hi} && t >= {a} * n && t <= {b} * n)"
                  f" return {{launch_{first}, launch_{second}}};")
@@ -449,6 +462,8 @@ def emit_tuning(header, schedules, available, sources, split, *, packed32=False)
     emit("inline DecodeStep step_fn(unsigned long long n) {")
     if packed32:
         emit("    if (n >= 17 && n <= 32) return {launch_ix5_rstep_4_1, nullptr};")
+    if packed64:
+        emit("    if (n >= 33 && n <= 64) return {launch_ix5_rstep_4_1, nullptr};")
     for n, step, joint in steps:
         emit(f"    if (n == {n}) return {{{step}, {joint}}};")
     emit("    return {};\n}")
@@ -460,6 +475,8 @@ def emit_tuning(header, schedules, available, sources, split, *, packed32=False)
     emit("inline Vocab vocab_fn(unsigned long long n) {")
     if packed32:
         emit("    if (n >= 17 && n <= 32) return {10, launch_ix5_shard_2048_1, launch_ix5_resolve_2048_1};")
+    if packed64:
+        emit("    if (n >= 33 && n <= 64) return {10, launch_ix5_shard_2048_1, launch_ix5_resolve_2048_1};")
     for n, parts, start, finish in vocab:
         emit(f"    if (n == {n}) return {{{parts}, launch_{start}, launch_{finish}}};")
     emit("    return {};\n}")

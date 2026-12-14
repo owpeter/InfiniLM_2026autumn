@@ -181,6 +181,32 @@ class Tuning(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_profiles([self.log(*rows)], self.available, "base")
 
+    def test_optional_packed64(self):
+        args = dict(header=StringIO(), schedules={}, available=self.available, sources=[], split={})
+        with self.assertRaisesRegex(ValueError, "requires packed32"):
+            emit_tuning(**args, packed64=True)
+        for name in ("drange32_16_2", "drun_64_4", "pconv32_2128_1", "pfinish_128_1",
+                     "rstep_4_1", "shard_2048_1", "resolve_2048_1", "drange64_16_2", "pconv64_2128_1"):
+            key = "ix5_" + name
+            if "64_" in name and name.startswith(("drange", "pconv")):
+                with self.assertRaisesRegex(ValueError, "missing packed.*" + key):
+                    emit_tuning(StringIO(), {}, self.available, [], {}, packed32=True, packed64=True)
+            folder = self.root / key
+            folder.mkdir()
+            (folder / "probe.so").write_text("packed")
+            (folder / (key + ".cpp")).write_text("// test")
+            self.available[key] = (folder, sha(folder / "probe.so"))
+        emit_tuning(**args, packed32=True, packed64=True)
+        self.assertEqual(len(set(args["sources"])), 9)
+        header = args["header"].getvalue()
+        self.assertEqual(header.count("n >= 17 && n <= 32"), 4)
+        self.assertEqual(header.count("n >= 33 && n <= 64"), 4)
+        self.assertEqual(header.count("n <= 64 && t >= 64 * n && t <= 4096)"), 2)
+        self.assertIn("#define INFINILM_IX_PACKED64_LINKED 1", header)
+        (folder / "probe.so").write_text("changed")
+        with self.assertRaisesRegex(ValueError, "changed library"):
+            emit_tuning(StringIO(), {}, self.available, [], {}, packed32=True, packed64=True)
+
     def test_optional_packed32(self):
         self.assertNotIn("PACKED32_LINKED", self.emit({}))
         with self.assertRaisesRegex(ValueError, "missing packed"):

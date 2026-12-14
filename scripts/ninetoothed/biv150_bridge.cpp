@@ -9,7 +9,9 @@
 
 namespace {
 using Count = std::uint64_t;
-#ifdef INFINILM_IX_PACKED32_LINKED
+#ifdef INFINILM_IX_PACKED64_LINKED
+constexpr Count max_packed_requests = 64;
+#elif defined(INFINILM_IX_PACKED32_LINKED)
 constexpr Count max_packed_requests = 32;
 #else
 constexpr Count max_packed_requests = 16;

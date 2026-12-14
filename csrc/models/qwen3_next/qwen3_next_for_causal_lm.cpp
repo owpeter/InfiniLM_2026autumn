@@ -144,7 +144,7 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
         }();
         // Wider batches require a linked rank-local reduction. No full-logit
         // gather or sampling path is extended beyond its existing limit.
-        if (rows > 17 && rows <= 33 && ids && use_max && ix::enabled(ix::TpVocab)) {
+        if (rows > 17 && rows <= 65 && ids && use_max && ix::enabled(ix::TpVocab)) {
             packed_capacity = ix_rank_size(rows - 1) != 0;
         }
 #endif
@@ -207,7 +207,7 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
                         *ids = Tensor::empty(runtime, {n}, DataType::kInt64);
                         if (ix_rank_resolve(runtime.stream(), n, joined->data(), (*ids)->data()))
                             throw std::runtime_error("NineToothed global argmax failed");
-                        static std::once_flag reported[33];
+                        static std::once_flag reported[65];
                         std::call_once(reported[n], [=] {
                             std::fprintf(stderr, "[ix-rank-max] active %zu x %zu\n",
                                          static_cast<size_t>(n), static_cast<size_t>(words));

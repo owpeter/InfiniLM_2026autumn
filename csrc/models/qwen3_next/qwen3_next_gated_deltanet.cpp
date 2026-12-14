@@ -393,7 +393,7 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
 #endif
     bool packed_step = is_decode && seq_len && seq_len <= 16;
 #if defined(INFINILM_NT_IX_STEP) && defined(INFINILM_NT_IX_HEADS)
-    if (is_decode && seq_len > 16 && seq_len <= 32) packed_step = ix_step_mode(seq_len) != 0;
+    if (is_decode && seq_len > 16 && seq_len <= 64) packed_step = ix_step_mode(seq_len) != 0;
 #endif
     if (packed_decode_weight_ && batch_size == 1 && (packed_step || packed_prompt)
         && ix::enabled(ix::PackedDelta) && !runtime.isGraphRecording() && hidden_states->is_contiguous()
