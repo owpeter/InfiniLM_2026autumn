@@ -2,6 +2,7 @@
 // INFINILM_IX_SUBMIT_CLOCK=1. No event, stream query or synchronization.
 #pragma once
 #ifdef INFINILM_NT_IX_SUBMIT_CLOCK
+#include "nt_ix_launch_trace.hpp"
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -25,12 +26,16 @@ public:
     explicit Span(int rank, std::size_t requests = 0, std::size_t tokens = 0)
         : rank_(rank), requests_(requests), tokens_(tokens) { mark(0); }
     void mark(unsigned slot) noexcept {
-        if (enabled()) ns_[slot] = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        if (!enabled()) return;
+        ns_[slot] = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (rank_ >= 0 && slot == 3) launch_trace.begin(ns_[slot]);
+        if (rank_ >= 0 && slot == 4) launch_trace.finish(ns_[slot]);
     }
     void emit() noexcept {
         if (!enabled()) return;
         mark(6);
+        if (rank_ >= 0) launch_trace.emit(rank_);
         std::fprintf(stderr, "IX_SUBMIT %d %zu %zu %lld %lld %lld %lld %lld %lld %lld\n",
                      rank_, requests_, tokens_, ns_[0], ns_[1], ns_[2], ns_[3], ns_[4], ns_[5], ns_[6]);
     }
