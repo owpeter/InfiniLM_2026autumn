@@ -99,6 +99,8 @@ def main():
     p.add_argument("--stream-profile", type=Path, nargs=3, metavar=("LOG", "DEPLOYMENT", "DRIVER"),
                    help="verified fused one-row projection, old provider and native timing harness")
     p.add_argument("--input-packet", action="store_true", help="link packed signed input expansion")
+    p.add_argument("--long-prefill", action="store_true",
+                   help="test up to 8192 packed tokens with 17..64 independent requests")
     p.add_argument("--packed64", action="store_true", help="also link the 33..64 request boundary tiles")
     p.add_argument("--packed32", action="store_true", help="extend the private TP8 bridge to 17..32 requests")
     p.add_argument("--jobs", type=int, default=4)
@@ -157,6 +159,8 @@ def main():
         before = small.copy()
         override(args.single_reference, args.row_profile, args.expert_profile, available, small, tuned)
         static = {k: v for k, v in small.items() if before.get(k) != v}
+    if args.long_prefill and not args.packed64:
+        raise ValueError("long prefill requires packed64")
     if args.packed64 and not args.packed32:
         raise ValueError("packed64 requires a checked packed32 setup")
     if args.packed32 and (not args.profiles or not heads or not args.tails):
@@ -260,7 +264,8 @@ def main():
                 raise ValueError("wrong router baseline for first-index profiles")
             if tuned.get("gemv") and (not small or small.get("shared_1") != "ix5_sharedv_32_2"):
                 raise ValueError("mismatched shared branch for single-row expert profile")
-            emit_tuning(header, tuned, available, sources, split, packed32=args.packed32, packed64=args.packed64)
+            emit_tuning(header, tuned, available, sources, split, packed32=args.packed32,
+                        packed64=args.packed64, long_prefill=args.long_prefill)
     root = Path(__file__).resolve().parents[2]
     sources.append(Path(__file__).with_name("biv150_bridge.cpp").resolve())
     cxx = os.environ.get("CXX", "g++")
@@ -295,6 +300,8 @@ def main():
         manifest["packed32"] = True
     if args.packed64:
         manifest["packed64"] = True
+    if args.long_prefill:
+        manifest["packed_limit"] = 8192
     (out / "link.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(lib, digest(lib))
 

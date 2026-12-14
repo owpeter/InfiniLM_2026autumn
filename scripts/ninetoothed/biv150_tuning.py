@@ -243,7 +243,7 @@ def read_profiles(paths, available, experts=None):
     return schedules
 
 
-def emit_tuning(header, schedules, available, sources, split, *, packed32=False, packed64=False):
+def emit_tuning(header, schedules, available, sources, split, *, packed32=False, packed64=False, long_prefill=False):
     def emit(line):
         print(line, file=header)
 
@@ -393,6 +393,9 @@ def emit_tuning(header, schedules, available, sources, split, *, packed32=False,
             raise ValueError("incompatible rank-local reductions")
         vocab.append((int(tag), (18992 + width - 1) // width, start, finish))
 
+    if long_prefill and not packed64:
+        raise ValueError("long prefill requires packed64")
+    max_packed_tokens = 8192 if long_prefill else 4096
     if packed64 and not packed32:
         raise ValueError("packed64 requires packed32")
     if packed32:
@@ -447,12 +450,12 @@ def emit_tuning(header, schedules, available, sources, split, *, packed32=False,
         if packed32:
             pair = ("launch_ix5_drange32_16_2, launch_ix5_drun_64_4" if function == "ragged_fn"
                     else "launch_ix5_pconv32_2128_1, launch_ix5_pfinish_128_1")
-            emit("    if (n >= 17 && n <= 32 && t >= 64 * n && t <= 256 * n && t <= 4096)"
+            emit(f"    if (n >= 17 && n <= 32 && t >= 64 * n && t <= 256 * n && t <= {max_packed_tokens})"
                  f" return {{{pair}}};")
         if packed64:
             pair = ("launch_ix5_drange64_16_2, launch_ix5_drun_64_4" if function == "ragged_fn"
                     else "launch_ix5_pconv64_2128_1, launch_ix5_pfinish_128_1")
-            emit("    if (n >= 33 && n <= 64 && t >= 64 * n && t <= 4096)"
+            emit(f"    if (n >= 33 && n <= 64 && t >= 64 * n && t <= {max_packed_tokens})"
                  f" return {{{pair}}};")
         for lo, hi, a, b, first, second in table:
             emit(f"    if (n >= {lo} && n <= {hi} && t >= {a} * n && t <= {b} * n)"

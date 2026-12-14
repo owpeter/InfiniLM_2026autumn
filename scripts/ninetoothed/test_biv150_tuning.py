@@ -203,6 +203,15 @@ class Tuning(unittest.TestCase):
         self.assertEqual(header.count("n >= 33 && n <= 64"), 4)
         self.assertEqual(header.count("n <= 64 && t >= 64 * n && t <= 4096)"), 2)
         self.assertIn("#define INFINILM_IX_PACKED64_LINKED 1", header)
+        for packed in (False, True):
+            with self.assertRaisesRegex(ValueError, "requires packed64"):
+                emit_tuning(StringIO(), {}, self.available, [], {}, packed32=packed, long_prefill=True)
+        extended = StringIO()
+        emit_tuning(extended, {}, self.available, [], {}, packed32=True, packed64=True, long_prefill=True)
+        text = extended.getvalue()
+        self.assertEqual(text.count("n <= 64 && t >= 64 * n && t <= 8192)"), 2)
+        self.assertEqual(text.count("n <= 32 && t >= 64 * n && t <= 256 * n && t <= 8192)"), 2)
+        self.assertEqual(text.replace("t <= 8192)", "t <= 4096)"), header)
         (folder / "probe.so").write_text("changed")
         with self.assertRaisesRegex(ValueError, "changed library"):
             emit_tuning(StringIO(), {}, self.available, [], {}, packed32=True, packed64=True)
