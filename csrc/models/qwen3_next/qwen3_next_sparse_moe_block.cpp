@@ -231,7 +231,9 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
                 if (status < 0) throw std::runtime_error("TP8 compact router projection failed");
                 if (!status) {
                     IX_PHASE_MARK("router_projection");
-                    auto result = Tensor::empty(runtime, shape, DataType::kBFloat16);
+                    auto result = adjacent->recycle_experts(runtime, shape)
+                        ? ix::DecodeWorkspace::get(runtime, 1, ix::Temporary::ExpertPartial, shape, DataType::kBFloat16)
+                        : Tensor::empty(runtime, shape, DataType::kBFloat16);
                     status = ix_route(stream, 1, base + Row::projection, base + Row::ids,
                                       base + Row::act, base + Row::logit, base + Row::scores, mode);
                     if (status) throw std::runtime_error("TP8 compact routing failed");
@@ -264,7 +266,15 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
             auto act = alloc(64);
             auto logit = alloc(1);
 #endif
+#if defined(INFINILM_NT_IX_DECODE_STORAGE) && defined(INFINILM_NT_IX_PEER_NORM) && defined(INFINILM_NT_IX_SMALL)
+            const bool recycle = direct && count == 1 && adjacent && adjacent->comm == local_comm_
+                                 && adjacent->recycle_experts(runtime, shape);
+            auto mixed = recycle
+                ? ix::DecodeWorkspace::get(runtime, 1, ix::Temporary::ExpertPartial, shape, DataType::kBFloat16)
+                : alloc(2048);
+#else
             auto mixed = alloc(2048);
+#endif
             auto stream = runtime.stream();
             const int routing = ix_route(stream, count, projection->data(), ids->data(),
                                          act->data(), logit->data(), scores->data(), mode);
@@ -366,7 +376,7 @@ infinilm::runtime::Tensor Qwen3NextSparseMoeBlock::forward(infinilm::runtime::Ru
             IX_PHASE_MARK("expert");
 #ifdef INFINILM_NT_IX_PEER_NORM
             if (adjacent && adjacent->comm == local_comm_) {
-                auto result = mixed->view(shape);
+                auto result = mixed->shape() == shape ? mixed : mixed->view(shape);
                 adjacent->reduce(runtime, result);
                 return result;
             }

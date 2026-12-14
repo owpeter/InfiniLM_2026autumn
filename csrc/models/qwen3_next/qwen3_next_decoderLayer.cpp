@@ -136,6 +136,7 @@ bool Qwen3NextDecoderLayer::forward_single_tp8(
 
         const auto &following = i + 1 == stack.size() ? last : *stack[i + 1]->input_layernorm_;
         IxFinalNorm next{following, residual, layer.single_comm_};
+        next.last = i + 1 == stack.size();
         hidden = layer.mlp_->forward(runtime, hidden, &next);
         next.finish(runtime, hidden);
         IX_PHASE_MARK("block");

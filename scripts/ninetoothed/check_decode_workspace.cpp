@@ -76,6 +76,23 @@ void exercise(int rank) {
             }
             assert(!Work::row_experts(&r, n));
             assert(!Work::row_delta(&r, n));
+            {
+                Work staged(&r, n, true, true, true);
+                assert(Work::partials(&r) == (n == 1) && !Work::partials(&other));
+                Tensor hidden;
+                if (n == 1) {
+                    for (int j = 0; j < 48; ++j) {
+                        auto attention = take(Temporary::AttnPartial);
+                        assert(attention && attention != hidden);
+                        hidden = std::move(attention);
+                        auto result = j == 47 ? Tensor::empty(r, {1, 10}, 4) : take(Temporary::ExpertPartial);
+                        assert(result && result != hidden);
+                        hidden = std::move(result);
+                    }
+                    assert(staged.hits() == 93 && hidden.use_count() == 1);
+                }
+            }
+            assert(!Work::partials(&r));
             const int begin = r.calls;
             for (int layer = 0; layer < 48; ++layer) {
                 auto ids = take(Temporary::Ids);
@@ -125,6 +142,10 @@ int main() {
         assert(use_workspace(n, "row") == (n == 1));
         assert(use_workspace(n, "delta") == (n == 1));
         assert(use_workspace(n, "tight") == (n == 1));
+        for (auto *v : {"out-single", "out-row", "out-delta", "out-tight"}) {
+            assert(infinilm::ix::reuse_partials(v));
+            assert(use_workspace(n, v) == (n == 1));
+        }
         assert(use_workspace(n, "batch") == (n == 16));
         assert(use_workspace(n, "both") == (n == 1 || n == 16));
     }
@@ -132,6 +153,10 @@ int main() {
     try { (void)infinilm::ix::use_workspace(1, "all"); }
     catch (const std::invalid_argument &) { rejected = true; }
     assert(rejected);
+    for (auto *v : {"out-both", "out-batch", "out-off", "out-out-row"}) {
+        try { (void)infinilm::ix::use_workspace(1, v); assert(false); }
+        catch (const std::invalid_argument &) {}
+    }
     std::array<std::thread, 8> workers;
     for (int i = 0; i < 8; ++i) workers[i] = std::thread(exercise, i);
     for (auto &w : workers) w.join();

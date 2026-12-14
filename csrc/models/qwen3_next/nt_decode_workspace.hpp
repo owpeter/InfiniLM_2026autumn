@@ -10,13 +10,21 @@ namespace infinilm::ix {
 // Only private, fully overwritten operands of the current decode step.
 // No model outputs, residuals, KV pages or recurrent states occupy a slot.
 enum class Temporary : std::size_t {
-    Ids, Scores, Activation, Logit, Experts, Decay, Beta, Recurrent, Gated, RowExperts, RowDelta, Count
+    Ids, Scores, Activation, Logit, Experts, Decay, Beta, Recurrent, Gated, RowExperts, RowDelta,
+    AttnPartial, ExpertPartial, Count
 };
+
+inline bool reuse_partials(const char *mode) {
+    return mode && !std::strncmp(mode, "out-", 4);
+}
 
 inline bool use_workspace(std::size_t rows, const char *mode) {
     if (!mode || !std::strcmp(mode, "off")) return false;
+    const bool partials = reuse_partials(mode);
+    if (partials) mode += 4;
     if (!std::strcmp(mode, "single") || !std::strcmp(mode, "row") ||
         !std::strcmp(mode, "delta") || !std::strcmp(mode, "tight")) return rows == 1;
+    if (partials) throw std::invalid_argument("output reuse requires a single-row workspace");
     if (!std::strcmp(mode, "batch")) return rows == 16;
     if (!std::strcmp(mode, "both")) return rows == 1 || rows == 16;
     throw std::invalid_argument("invalid INFINILM_IX_DECODE_STORAGE");
@@ -61,14 +69,15 @@ class StepWorkspace {
     StepWorkspace *previous_;
     const void *owner_;
     std::size_t rows_;
-    bool compact_, delta_;
+    bool compact_, delta_, partials_;
     std::array<Tensor, static_cast<std::size_t>(Temporary::Count)> slots_{};
     std::size_t hits_ = 0;
 
 public:
-    StepWorkspace(const void *owner, std::size_t rows, bool compact = false, bool delta = false) noexcept
+    StepWorkspace(const void *owner, std::size_t rows, bool compact = false, bool delta = false,
+                  bool partials = false) noexcept
         : previous_(active_), owner_(owner), rows_(rows),
-          compact_(compact && rows == 1), delta_(delta && rows == 1) {
+          compact_(compact && rows == 1), delta_(delta && rows == 1), partials_(partials && rows == 1) {
         active_ = (owner && (rows == 1 || rows == 16)) ? this : nullptr;
     }
     StepWorkspace(const StepWorkspace &) = delete;
@@ -87,6 +96,10 @@ public:
 
     static bool row_delta(const void *owner, std::size_t rows) {
         return active(owner, rows) && active_->delta_;
+    }
+
+    static bool partials(const void *owner) {
+        return active(owner, 1) && active_->partials_;
     }
 
     template<class Runtime, class DType>
