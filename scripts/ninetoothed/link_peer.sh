@@ -159,6 +159,23 @@ PY
     find "$norm/$name" -maxdepth 1 -name '*.cpp' ! -name '*.tmp.cpp' -print0 | \
         xargs -0 -r -P4 -n1 g++ -std=c++17 -O3 -fPIC -I"$sdk/include" -c
 fi
+if [[ -n ${IX_PEER_OWNED_NORM_DIR:-} ]]; then
+    [[ ${IX_PEER_TRANSPORT:-} == prompt-pairs* && -z ${IX_PEER_PANEL_DIR:-} ]]
+    owner=$(realpath "$IX_PEER_OWNED_NORM_DIR")
+    name=ix5_ownednorm_2048_8
+    python -B - "$owner" "$name" <<'PY'
+import hashlib, json, pathlib, sys
+root, name = pathlib.Path(sys.argv[1]), sys.argv[2]
+manifest = json.loads((root / "manifest.json").read_text())
+if (manifest.get("lower_only") or
+        hashlib.sha256((root / name / "probe.so").read_bytes()).hexdigest() != manifest["binaries"][name]):
+    raise ValueError("invalid peer norm build")
+PY
+    printf '#include "%s/%s/%s.h"\n' "$owner" "$name" "$name" >> peer_tiles.inc
+    flags+=(-DIX_PEER_OWNED_NORM)
+    find "$owner/$name" -maxdepth 1 -name '*.cpp' ! -name '*.tmp.cpp' -print0 | \
+        xargs -0 -r -P4 -n1 g++ -std=c++17 -O3 -fPIC -I"$sdk/include" -c
+fi
 printf '%s\n' "${IX_PEER_TRANSPORT:-volatile}" > transport.txt
 "$sdk/bin/clang++" "${flags[@]}" -std=c++17 -O3 -fPIC -x ivcore --cuda-gpu-arch=ivcore11 --cuda-path="$sdk" \
     -I"$out" -I"$inc" -I"$sdk/include" \
@@ -197,6 +214,10 @@ fi
 if [[ -n ${IX_PEER_BULK_DIR:-} ]]; then
     test "$(grep -Ec ' T launch_bulk8_[0-9]+_[0-9]+$' symbols.txt)" = 6
     sha256sum "$bulk/manifest.json" "$here/ix_bulk.h" >> built.sha256
+fi
+if [[ -n ${IX_PEER_OWNED_NORM_DIR:-} ]]; then
+    grep -E ' T ix_peer_owned_norm$' symbols.txt
+    sha256sum "$owner/manifest.json" >> built.sha256
 fi
 cat built.sha256
 if [[ -n ${IX_PEER_GROUP_DIR:-} ]]; then

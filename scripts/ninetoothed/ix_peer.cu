@@ -1019,6 +1019,43 @@ extern "C" int ix_peer_sum(void *group, int rank, void *stream, std::uint64_t co
     return kernels[variant](stream, {base, shape, strides}, {dst, output, flat});
 }
 
+#ifdef IX_PEER_OWNED_NORM
+// A compact row shard always belongs to this TP rank for the entire
+// stack. Only the normalized hidden state is replicated. No caller may
+// inspect a full residual from a subset of the row-shard buffers.
+extern "C" int ix_peer_owned_norm(void *group, int rank, void *stream, void *hidden, void *pair,
+                                  const void *weight, float epsilon, int stripes, int packed) {
+    if (!group || rank < 0 || rank >= ranks || !hidden || !pair || !weight ||
+        hidden == pair || hidden == weight || pair == weight || !(epsilon > 0.f) ||
+        (stripes != 1 && stripes != 2 && stripes != 4 && stripes != 8) ||
+        (packed != 0 && packed != 1)) return -1;
+    constexpr int shard = 2 * 2048;
+    static_assert(capacity == ranks * shard && panel_pitch == capacity);
+    auto *g = static_cast<Group *>(group);
+    auto &counter = g->state[rank].sequence;
+    if (counter == ~0u) return -2;
+    const auto epoch = ++counter;
+    auto s = static_cast<cudaStream_t>(stream);
+    auto *y = static_cast<std::uint16_t *>(hidden);
+    auto *local = y + rank * shard;
+    // No rank writes its own normalized rows until it has posted every
+    // partial and finished reading the old hidden state on this stream.
+    int rc = packed ? send_prompt<false>(g->boxes, rank, s, y, shard, epoch, stripes, nullptr)
+                    : exchange<Phase::Scatter>(g->boxes, rank, s, y, shard, epoch, stripes, nullptr);
+    if (rc) return rc;
+    auto *base = &g->boxes.buffer[rank][epoch & 1u].data[0][0];
+    std::uint64_t shape[]{ranks, shard}, rows[]{2, 2048}, one[]{1};
+    std::int64_t strides[]{capacity, 1}, flat[]{2048, 1};
+    double eps = epsilon;
+    rc = launch_ix5_ownednorm_2048_8(stream, {base, shape, strides}, {pair, rows, flat},
+                                      {const_cast<void *>(weight), rows + 1, flat + 1},
+                                      {&eps, one, flat + 1}, {local, rows, flat});
+    if (rc) return rc;
+    return packed ? send_prompt<true>(g->boxes, rank, s, local, shard, epoch, stripes, y)
+                  : exchange<Phase::Gather>(g->boxes, rank, s, local, shard, epoch, stripes, y);
+}
+#endif
+
 #ifdef IX_PEER_NORM
 // A single 2048-element row already has all eight partials in this bank.
 // Consume them before the next stream operation can reuse the same bank.
