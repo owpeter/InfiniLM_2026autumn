@@ -433,6 +433,48 @@ infinilm::runtime::Tensor Qwen3NextGatedDeltaNet::forward(
 #endif
             if (use_stream && is_decode && seq_len == 1 && requests == 1 && hidden_states->numel() == 2048
                 && runtime.graphCaptureState() == infinilm::execution::graph::GraphManager::CaptureState::kInactive) {
+#if defined(INFINILM_NT_IX_DECODE_STORAGE) && defined(INFINILM_NT_IX_STEP) && defined(INFINILM_NT_IX_HEADS) && !defined(INFINILM_NT_IX_STEP_TRIAL)
+                // Resolve both operators before updating the convolution state. Once
+                // either state has been touched, an error must abort the forward.
+                if (ix::DecodeWorkspace::row_delta(&runtime, seq_len) && ix_step_mode(1)
+                    && device_.type() == Device::Type::kIluvatar && local_num_key_heads_ == 2
+                    && local_num_value_heads_ == 4 && key_head_dim_ == 128 && value_head_dim_ == 128
+                    && norm_->eps() > 0 && valid(norm_->weight(), DataType::kBFloat16, 128)) {
+                    auto pool = forward_context.ssm_state_vec[layer_idx_];
+                    if (pool && pool->ndim() == 4 && pool->size(0) && pool->size(1) == 4
+                        && pool->size(2) == 128 && pool->size(3) == 128
+                        && valid(pool, DataType::kBFloat16, pool->size(0) * 65536)) {
+                        using Row = ix::RowDeltaLayout;
+                        auto area = ix::DecodeWorkspace::get(runtime, 1, ix::Temporary::RowDelta,
+                                                             {Row::bytes / 2}, DataType::kBFloat16);
+                        auto gated = ix::DecodeWorkspace::get(runtime, 1, ix::Temporary::Gated,
+                                                              {1, 1, 512}, DataType::kBFloat16);
+                        auto *base = static_cast<unsigned char *>(area->data());
+                        auto rc = ix_stream(runtime.stream(), state->size(0), hidden_states->data(),
+                            packed_decode_weight_->data(), weight->data(), state->data(), first->data(), last->data(),
+                            a_log->data(), bias->data(), base + Row::g, base + Row::beta, base);
+                        if (rc) throw std::runtime_error("TP8 row DeltaNet projection: " + std::to_string(rc));
+                        INFINILM_TRACE_OP(NineToothedStreamDelta, area);
+                        IX_PHASE_MARK("delta_projection");
+                        rc = ix_step(runtime.stream(), 1, pool->size(0), static_cast<float>(norm_->eps()),
+                                     base, base + Row::g, base + Row::beta, pool->data(),
+                                     first->data(), last->data(), base + Row::z, norm_->weight()->data(),
+                                     base + Row::scratch, gated->data());
+                        if (rc) throw std::runtime_error("TP8 row DeltaNet step: " + std::to_string(rc));
+                        static std::once_flag row_reported;
+                        std::call_once(row_reported, [] {
+                            std::fprintf(stderr, "[ix-stream] active 1544x2048\n[ix-step] active 1 mode %d\n",
+                                         ix_step_mode(1));
+                        });
+                        INFINILM_TRACE_OP(NineToothedDeltaStep, gated);
+                        IX_PHASE_MARK("recurrence");
+#ifdef INFINILM_NT_IX_PEER_NORM
+                        if (adjacent) return adjacent->project(runtime, *out_proj_, gated);
+#endif
+                        return out_proj_->forward(runtime, gated);
+                    }
+                }
+#endif
                 // The one-row layout stores QKV, Z and the two four-head projections.
                 // Views keep the same allocation alive through the recurrent consumer.
                 auto packed = Tensor::empty(runtime, {1544}, DataType::kBFloat16);

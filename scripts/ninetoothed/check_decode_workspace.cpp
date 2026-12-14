@@ -49,7 +49,11 @@ void exercise(int rank) {
             assert(!Work::active(&r, n + 1));
             assert(!Work::row_experts(&r, n));
             {
-                Work compact(&r, n, true);
+                assert(!Work::row_delta(&r, n));
+                Work compact(&r, n, true, true);
+                assert(Work::row_delta(&r, n) == (n == 1));
+                assert(!Work::row_delta(&r, n + 1));
+                assert(!Work::row_delta(&other, n));
                 assert(Work::row_experts(&r, n) == (n == 1));
                 assert(!Work::row_experts(&other, n));
                 if (n == 1) {
@@ -60,9 +64,18 @@ void exercise(int rank) {
                         assert(a);
                     }
                     assert(compact.hits() == 47);
+                    using Delta = infinilm::ix::RowDeltaLayout;
+                    static_assert(Delta::bytes == 4864 && Delta::scratch == 3840);
+                    for (int j = 0; j < 36; ++j) {
+                        auto a = Work::get(r, n, Temporary::RowDelta, {Delta::bytes / 2}, 2);
+                        auto b = Work::get(r, n, Temporary::Gated, {1, 1, 512}, 2);
+                        assert(a && b && a != b);
+                    }
+                    assert(compact.hits() == 117);
                 }
             }
             assert(!Work::row_experts(&r, n));
+            assert(!Work::row_delta(&r, n));
             const int begin = r.calls;
             for (int layer = 0; layer < 48; ++layer) {
                 auto ids = take(Temporary::Ids);
@@ -110,6 +123,8 @@ int main() {
         assert(!use_workspace(n, nullptr) && !use_workspace(n, "off"));
         assert(use_workspace(n, "single") == (n == 1));
         assert(use_workspace(n, "row") == (n == 1));
+        assert(use_workspace(n, "delta") == (n == 1));
+        assert(use_workspace(n, "tight") == (n == 1));
         assert(use_workspace(n, "batch") == (n == 16));
         assert(use_workspace(n, "both") == (n == 1 || n == 16));
     }

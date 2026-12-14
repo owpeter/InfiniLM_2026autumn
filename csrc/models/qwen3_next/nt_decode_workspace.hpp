@@ -10,12 +10,13 @@ namespace infinilm::ix {
 // Only private, fully overwritten operands of the current decode step.
 // No model outputs, residuals, KV pages or recurrent states occupy a slot.
 enum class Temporary : std::size_t {
-    Ids, Scores, Activation, Logit, Experts, Decay, Beta, Recurrent, Gated, RowExperts, Count
+    Ids, Scores, Activation, Logit, Experts, Decay, Beta, Recurrent, Gated, RowExperts, RowDelta, Count
 };
 
 inline bool use_workspace(std::size_t rows, const char *mode) {
     if (!mode || !std::strcmp(mode, "off")) return false;
-    if (!std::strcmp(mode, "single") || !std::strcmp(mode, "row")) return rows == 1;
+    if (!std::strcmp(mode, "single") || !std::strcmp(mode, "row") ||
+        !std::strcmp(mode, "delta") || !std::strcmp(mode, "tight")) return rows == 1;
     if (!std::strcmp(mode, "batch")) return rows == 16;
     if (!std::strcmp(mode, "both")) return rows == 1 || rows == 16;
     throw std::invalid_argument("invalid INFINILM_IX_DECODE_STORAGE");
@@ -38,6 +39,19 @@ struct RowExpertLayout {
     static_assert(logit >= act + 64 * 2 && scratch >= logit + 2 && bytes % 4 == 0);
 };
 
+// Single stream projection followed by a packed recurrent step. All
+// offsets are bytes. Keep the FP32 gates disjoint from both BF16 buffers.
+struct RowDeltaLayout {
+    static constexpr std::size_t z = 1024 * 2;
+    static constexpr std::size_t g = 3328;
+    static constexpr std::size_t beta = g + 256;
+    static constexpr std::size_t scratch = beta + 256;
+    static constexpr std::size_t bytes = scratch + 512 * 2;
+    static_assert(z + 512 * 2 <= 1544 * 2 && g >= 1544 * 2);
+    static_assert(beta >= g + 4 * 4 && scratch >= beta + 4 * 4);
+    static_assert((z | g | beta | scratch | bytes) % 256 == 0);
+};
+
 // One worker, one Runtime and one stream. Writes of the next layer are
 // ordered after all reads by the preceding layer. Borrowed handles prevent
 // reuse. Never store a view into these slots beyond the kernel call chain.
@@ -47,13 +61,14 @@ class StepWorkspace {
     StepWorkspace *previous_;
     const void *owner_;
     std::size_t rows_;
-    bool compact_;
+    bool compact_, delta_;
     std::array<Tensor, static_cast<std::size_t>(Temporary::Count)> slots_{};
     std::size_t hits_ = 0;
 
 public:
-    StepWorkspace(const void *owner, std::size_t rows, bool compact = false) noexcept
-        : previous_(active_), owner_(owner), rows_(rows), compact_(compact && rows == 1) {
+    StepWorkspace(const void *owner, std::size_t rows, bool compact = false, bool delta = false) noexcept
+        : previous_(active_), owner_(owner), rows_(rows),
+          compact_(compact && rows == 1), delta_(delta && rows == 1) {
         active_ = (owner && (rows == 1 || rows == 16)) ? this : nullptr;
     }
     StepWorkspace(const StepWorkspace &) = delete;
@@ -68,6 +83,10 @@ public:
 
     static bool row_experts(const void *owner, std::size_t rows) {
         return active(owner, rows) && active_->compact_;
+    }
+
+    static bool row_delta(const void *owner, std::size_t rows) {
+        return active(owner, rows) && active_->delta_;
     }
 
     template<class Runtime, class DType>

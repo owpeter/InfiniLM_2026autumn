@@ -130,8 +130,10 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
                              && storage_runtime.device().type() == runtime::Device::Type::kIluvatar
                              && !storage_runtime.isGraphRecording()
                              && storage_runtime.graphCaptureState() == execution::graph::GraphManager::CaptureState::kInactive;
+    const bool both_rows = use_storage && !std::strcmp(storage_mode, "tight");
     ix::DecodeWorkspace workspace(use_storage ? &storage_runtime : nullptr, decode_rows,
-                                  use_storage && !std::strcmp(storage_mode, "row"));
+                                  both_rows || (use_storage && !std::strcmp(storage_mode, "row")),
+                                  both_rows || (use_storage && !std::strcmp(storage_mode, "delta")));
 #endif
     auto hidden_states = model_->forward(input, forward_context);
 #ifdef INFINILM_NT_IX_DECODE_STORAGE
