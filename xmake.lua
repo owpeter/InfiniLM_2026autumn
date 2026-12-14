@@ -163,6 +163,9 @@ target("_infinilm")
             add_links("infinilm_nt_biv150")
             if os.getenv("INFINILM_NT_IX_DECODE_STORAGE") == "1" then
                 add_defines("INFINILM_NT_IX_DECODE_STORAGE")
+                if os.getenv("INFINILM_NT_IX_STORAGE_TRIAL") == "1" then
+                    add_defines("INFINILM_NT_IX_STORAGE_TRIAL")
+                end
             end
             if os.getenv("INFINILM_NT_IX_SUBMIT_CLOCK") == "1" then
                 add_defines("INFINILM_NT_IX_SUBMIT_CLOCK")

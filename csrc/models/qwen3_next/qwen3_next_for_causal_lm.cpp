@@ -35,6 +35,34 @@
 #include <utility>
 #include <vector>
 
+#ifdef INFINILM_NT_IX_STORAGE_TRIAL
+#include <array>
+#include <atomic>
+#include <cstdint>
+namespace {
+struct alignas(64) WorkspaceCount {
+    std::atomic<std::uint64_t> prompt{0}, decode{0}, hits{0}, arm_sum{0};
+};
+constexpr std::array<const char *, 9> trials{
+    "off", "single", "row", "delta", "tight", "out-single", "out-row", "out-delta", "out-tight"};
+std::atomic<int> trial_index{-1};
+std::array<WorkspaceCount, 8> trial_counts;
+} // namespace
+
+// Diagnostic build only. The synchronous driver changes modes between
+// complete generate calls, after all rank workers have returned.
+extern "C" __attribute__((visibility("default"))) int ix_storage_trial(int next, std::uint64_t *out) {
+    if (!out || next < -1 || next >= static_cast<int>(trials.size())) return -2;
+    for (std::size_t i = 0; i < trial_counts.size(); ++i) {
+        out[4 * i] = trial_counts[i].prompt.exchange(0);
+        out[4 * i + 1] = trial_counts[i].decode.exchange(0);
+        out[4 * i + 2] = trial_counts[i].hits.exchange(0);
+        out[4 * i + 3] = trial_counts[i].arm_sum.exchange(0);
+    }
+    return trial_index.exchange(next);
+}
+#endif
+
 namespace infinilm::models::qwen3_next {
 
 Qwen3NextForCausalLM::Qwen3NextForCausalLM(
@@ -124,6 +152,10 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
     auto &storage_runtime = forward_context.require_runtime();
     const std::size_t decode_rows = offset_count > 1 ? offset_count - 1 : 0;
     const auto *storage_mode = std::getenv("INFINILM_IX_DECODE_STORAGE");
+#ifdef INFINILM_NT_IX_STORAGE_TRIAL
+    const int arm = trial_index.load(std::memory_order_acquire);
+    if (arm >= 0) storage_mode = trials.at(arm);
+#endif
     const bool use_storage = ix::use_workspace(decode_rows, storage_mode)
                              && input.input_ids && *input.input_ids && (*input.input_ids)->numel() == decode_rows
                              && input.block_tables && !input.sample_all_positions && !input.target_hidden_states
@@ -139,6 +171,17 @@ infinilm::InfinilmModel::Output Qwen3NextForCausalLM::forward_sampled(
 #endif
     auto hidden_states = model_->forward(input, forward_context);
 #ifdef INFINILM_NT_IX_DECODE_STORAGE
+#ifdef INFINILM_NT_IX_STORAGE_TRIAL
+    if (arm >= 0) {
+        if (decode_rows != 1 || !input.input_ids || !*input.input_ids)
+            throw std::runtime_error("workspace trial requires single-request calls");
+        auto &stats = trial_counts.at(storage_runtime.device().index());
+        auto &calls = (*input.input_ids)->numel() == 1 ? stats.decode : stats.prompt;
+        calls.fetch_add(1, std::memory_order_relaxed);
+        stats.hits.fetch_add(workspace.hits(), std::memory_order_relaxed);
+        stats.arm_sum.fetch_add(static_cast<std::uint64_t>(arm + 1), std::memory_order_relaxed);
+    } else
+#endif
     if (workspace.hits()) {
         static thread_local bool reported[2]{};
         auto &seen = reported[decode_rows == 16];
