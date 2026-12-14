@@ -4,6 +4,9 @@
 #include "tp8_prompt_layout.cu"
 #undef infinilm_nt_parallel_prompt
 #include "nt_prompt_ranges.h"
+#ifdef IX_MATCH_ROWS
+#include "tp8_distinct.cuh"
+#endif
 
 struct Plan {
     const char* name;
@@ -89,15 +92,33 @@ static int project_halves(const char* name, int device, void* stream, std::uint6
     if (status != cudaSuccess) return static_cast<int>(status);
     status = cudaMemsetAsync(offsets, 0, 512 * sizeof(int), s);
     if (status != cudaSuccess) return static_cast<int>(status);
-    rank_pairs<<<(l.rows + 255) / 256, 256, 0, s>>>(static_cast<const int*>(ids), l.pairs,
-        l.rows, base, base + l.sorted, base + l.experts, offsets);
+#ifdef IX_MATCH_ROWS
+    const bool distinct = match_enabled(tokens, hidden);
+    if (distinct) {
+        const int match = group_distinct(s, tokens, hidden, static_cast<const int*>(ids), l, base);
+        if (match) return match;
+    } else
+#endif
+    {
+        rank_pairs<<<(l.rows + 255) / 256, 256, 0, s>>>(static_cast<const int*>(ids), l.pairs,
+            l.rows, base, base + l.sorted, base + l.experts, offsets);
+    }
     status = cudaGetLastError();
     if (status != cudaSuccess) return static_cast<int>(status);
     wide_offsets<<<1, 512, 0, s>>>(plan->width, offsets, base + l.experts, base + l.total);
     status = cudaGetLastError();
     if (status != cudaSuccess) return static_cast<int>(status);
-    invert_pairs<<<(l.pairs + 255) / 256, 256, 0, s>>>(static_cast<const int*>(ids), l.pairs,
-        l.rows, base, base + l.sorted, offsets);
+#ifdef IX_MATCH_ROWS
+    if (distinct) {
+        const int* ranks = base + l.metadata + kBuckets + 2 * tokens;
+        invert_distinct<<<(l.pairs + 255) / 256, 256, 0, s>>>(static_cast<const int*>(ids), l.pairs,
+            l.rows, ranks, base, base + l.sorted, offsets);
+    } else
+#endif
+    {
+        invert_pairs<<<(l.pairs + 255) / 256, 256, 0, s>>>(static_cast<const int*>(ids), l.pairs,
+            l.rows, base, base + l.sorted, offsets);
+    }
     status = cudaGetLastError();
     if (status != cudaSuccess) return static_cast<int>(status);
 

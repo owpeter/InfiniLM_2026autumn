@@ -33,6 +33,10 @@ inline bool can_split(Count n, const char* plan) {
     return std::strcmp(plan, n < 2048 ? "m16ki1a128" : "m64ki5a256") == 0;
 }
 
+inline constexpr Count kBuckets = 32768;
+// Leaders, keys, owners and per-route immutable ranks, in int32 units.
+inline constexpr Count match_storage(Count n) { return kBuckets + 12 * n; }
+
 // rank_pairs initializes a table of rows/16 expert IDs even for larger tiles.
 // Only the first rows/m of those entries are read by the new AOT kernels.
 struct WideLayout {

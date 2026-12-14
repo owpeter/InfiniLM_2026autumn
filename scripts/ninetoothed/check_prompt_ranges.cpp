@@ -26,6 +26,8 @@ int main() {
     for (Count width : {16, 32, 64}) {
         for (Count n = min_tokens(width); n <= infinilm::nt_prompt::kLimit; ++n) {
             WideLayout l(n, width);
+            assert(match_storage(n) <= l.rows * 32);
+            assert(l.metadata + match_storage(n) < l.elements() / 2);
             ++bounds;
             for (Count columns : {64, 128, 256}) {
                 const auto anchors = l.rows / width * (1024 / columns);
